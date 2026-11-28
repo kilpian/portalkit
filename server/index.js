@@ -3,7 +3,7 @@ import pkg from 'pg'
 import cors from 'cors'
 import helmet from 'helmet'
 import compression from 'compression'
-import rateLimit from 'express-rate-limit'
+import rateLimit, { ipKeyGenerator } from 'express-rate-limit'
 import Stripe from 'stripe'
 import { Resend } from 'resend'
 import { createClerkClient, verifyToken } from '@clerk/backend'
@@ -121,6 +121,10 @@ async function sendBrevoEmail({ from, to, subject, html }) {
 
 const { Pool } = pkg
 const app = express()
+// Browsers call Railway directly (VITE_API_URL), so exactly one proxy hop sits in
+// front of us: Railway's edge, which appends the real client address to
+// X-Forwarded-For. req.ip is that address; anything further left is client-supplied.
+app.set('trust proxy', 1)
 const PORT = process.env.PORT || 3001
 
 if (!process.env.DATABASE_URL) throw new Error('DATABASE_URL environment variable is required')
@@ -676,8 +680,25 @@ async function ownsClient(userId, clientId) {
 const newPaymentLinkToken = () => crypto.randomBytes(16).toString('hex')
 
 function getClientIp(req) {
-  const forwarded = req.headers['x-forwarded-for']
-  return (forwarded ? forwarded.split(',')[0].trim() : null) || req.socket?.remoteAddress || 'unknown'
+  return req.ip || 'unknown'
+}
+
+// Public routes that send email: a shared per-IP cap plus a per-target cap
+// (username or portal/proposal token), so one IP can't spray mail and many IPs
+// can't flood one photographer or client.
+const emailIpLimiter = rateLimit({
+  windowMs: 60 * 60 * 1000, max: 60,
+  keyGenerator: req => ipKeyGenerator(req.ip),
+  message: { error: 'Too many requests. Please try again later.' },
+  standardHeaders: true, legacyHeaders: false,
+})
+function emailTargetLimiter(param, max = 30) {
+  return rateLimit({
+    windowMs: 60 * 60 * 1000, max,
+    keyGenerator: req => `${param}:${req.params[param]}`,
+    message: { error: 'Too many requests. Please try again later.' },
+    standardHeaders: true, legacyHeaders: false,
+  })
 }
 
 async function recordLoginFailure(ip) {
@@ -724,6 +745,7 @@ app.use(async (req, res, next) => {
 const aiLimiter = rateLimit({
   windowMs: 60 * 60 * 1000,
   max: 10,
+  keyGenerator: req => `user:${req.userId}`,
   message: { error: 'AI usage limit reached. Please wait before generating more content.' },
   standardHeaders: true,
   legacyHeaders: false,
@@ -5947,7 +5969,7 @@ const downloadRequestLimiter = rateLimit({
   windowMs: 15 * 60 * 1000, limit: 10,
   message: { error: 'Too many download requests. Please try again later.' },
   standardHeaders: true, legacyHeaders: false, validate: false,
-  keyGenerator: req => `${getClientIp(req)}:${req.params.token}`,
+  keyGenerator: req => `${ipKeyGenerator(req.ip)}:${req.params.token}`,
 })
 
 app.get('/api/portals/:token/gallery', async (req, res) => {
@@ -6137,7 +6159,7 @@ app.get('/api/portals/:token', async (req, res) => {
 
 // ── CONTRACT SIGNING (public) ─────────────────────────────────
 
-app.post('/api/portals/:token/contracts/:contractId/sign', async (req, res) => {
+app.post('/api/portals/:token/contracts/:contractId/sign', emailIpLimiter, emailTargetLimiter('token', 10), async (req, res) => {
   const { signer_name } = req.body
   if (!signer_name?.trim()) return res.status(400).json({ error: 'signer_name is required' })
   try {
@@ -6153,7 +6175,7 @@ app.post('/api/portals/:token/contracts/:contractId/sign', async (req, res) => {
     if (!contractResult.rows.length) return res.status(404).json({ error: 'Contract not found or already signed' })
     const contract = contractResult.rows[0]
 
-    const signerIp = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim() || req.ip || 'unknown'
+    const signerIp = req.ip || 'unknown'
     const hash = crypto.createHash('sha256').update(contract.content || '').digest('hex')
 
     const newStatus = contract.photographer_signed_at ? 'fully_signed' : 'signed'
@@ -6356,7 +6378,7 @@ app.get('/api/portals/:token/messages', async (req, res) => {
   }
 })
 
-app.post('/api/portals/:token/messages', async (req, res) => {
+app.post('/api/portals/:token/messages', emailIpLimiter, emailTargetLimiter('token', 60), async (req, res) => {
   const { content, sender_name } = req.body
   if (!content?.trim()) return res.status(400).json({ error: 'content required' })
   try {
@@ -6417,7 +6439,7 @@ app.post('/api/portals/:token/invoices/:invoiceId/pay', async (req, res) => {
     console.log('💳 Payment attempt:', {
       token: req.params.token.slice(0, 8) + '...',
       invoiceId: req.params.invoiceId,
-      ip: req.headers['x-forwarded-for'] || req.socket.remoteAddress,
+      ip: req.ip,
       time: new Date().toISOString(),
     })
 
@@ -6990,7 +7012,7 @@ app.get('/api/portals/:token/questionnaires', async (req, res) => {
   } catch (err) { res.status(500).json({ error: 'Server error' }) }
 })
 
-app.post('/api/portals/:token/questionnaires/:id/respond', async (req, res) => {
+app.post('/api/portals/:token/questionnaires/:id/respond', emailIpLimiter, emailTargetLimiter('token', 10), async (req, res) => {
   const { responses } = req.body
   try {
     const clientRes = await pool.query('SELECT id FROM clients WHERE portal_token=$1', [req.params.token])
@@ -7250,7 +7272,7 @@ app.get('/api/book/:username/availability', async (req, res) => {
   }
 })
 
-app.post('/api/book/:username/book', async (req, res) => {
+app.post('/api/book/:username/book', emailIpLimiter, emailTargetLimiter('username', 20), async (req, res) => {
   const { session_type_id, date, start_time, client_name, client_email, client_phone, notes } = req.body
   if (!date || !start_time || !client_name || !client_email) {
     return res.status(400).json({ error: 'date, start_time, client_name, and client_email are required' })
@@ -7474,7 +7496,7 @@ async function generateAndSendAllTemplates(email, fromTool) {
 
 app.options('/api/tools/capture-lead', publicCors)
 app.post('/api/tools/capture-lead', publicCors, async (req, res) => {
-  const ip = req.headers['x-forwarded-for']?.split(',')[0].trim() || req.socket.remoteAddress || 'unknown'
+  const ip = req.ip || 'unknown'
   if (!checkFreeToolLimit(ip)) return res.status(429).json({ error: 'Too many requests. Please try again in an hour.' })
   try {
     const { email, tool, source } = req.body
@@ -7509,7 +7531,7 @@ app.post('/api/tools/capture-lead', publicCors, async (req, res) => {
 
 app.options('/api/tools/shot-list', publicCors)
 app.post('/api/tools/shot-list', publicCors, async (req, res) => {
-  const ip = req.headers['x-forwarded-for']?.split(',')[0].trim() || req.socket.remoteAddress || 'unknown'
+  const ip = req.ip || 'unknown'
   if (!checkFreeToolLimit(ip)) return res.status(429).json({ error: 'Too many requests. Please try again in an hour.' })
   try {
     const { venue, style, family, special } = req.body
@@ -7549,7 +7571,7 @@ Return ONLY plain text. No markdown. No pound signs. No asterisks. No hashtags. 
 
 app.options('/api/tools/timeline', publicCors)
 app.post('/api/tools/timeline', publicCors, async (req, res) => {
-  const ip = req.headers['x-forwarded-for']?.split(',')[0].trim() || req.socket.remoteAddress || 'unknown'
+  const ip = req.ip || 'unknown'
   if (!checkFreeToolLimit(ip)) return res.status(429).json({ error: 'Too many requests. Please try again in an hour.' })
   try {
     const { ceremony_time, ceremony_duration, distance, golden_hour, reception_end, notes } = req.body
@@ -7584,7 +7606,7 @@ Return ONLY plain text. No markdown. No pound signs. No asterisks. Use ALL CAPS 
 
 app.options('/api/tools/questionnaire', publicCors)
 app.post('/api/tools/questionnaire', publicCors, async (req, res) => {
-  const ip = req.headers['x-forwarded-for']?.split(',')[0].trim() || req.socket.remoteAddress || 'unknown'
+  const ip = req.ip || 'unknown'
   if (!checkFreeToolLimit(ip)) return res.status(429).json({ error: 'Too many requests. Please try again in an hour.' })
   try {
     const { wedding_type, style, events, focus } = req.body
@@ -7620,7 +7642,7 @@ Return ONLY plain text. No markdown. No pound signs. No asterisks. No hashtags. 
 
 app.options('/api/tools/pricing-guide', publicCors)
 app.post('/api/tools/pricing-guide', publicCors, async (req, res) => {
-  const ip = req.headers['x-forwarded-for']?.split(',')[0].trim() || req.socket.remoteAddress || 'unknown'
+  const ip = req.ip || 'unknown'
   if (!checkFreeToolLimit(ip)) return res.status(429).json({ error: 'Too many requests. Please try again in an hour.' })
   try {
     const { city, experience, packages, hours, differentiator } = req.body
@@ -7770,7 +7792,7 @@ app.get('/api/lead/:username', publicCors, async (req, res) => {
 })
 
 app.options('/api/lead/:username/submit', publicCors)
-app.post('/api/lead/:username/submit', publicCors, async (req, res) => {
+app.post('/api/lead/:username/submit', publicCors, emailIpLimiter, emailTargetLimiter('username', 30), async (req, res) => {
   console.log('Lead form submission received')
   const { name, email, phone, event_type, event_date, message } = req.body
   if (!name?.trim()) return res.status(400).json({ error: 'Name is required' })
@@ -7884,7 +7906,7 @@ app.delete('/api/payment-links/:id', requireAuth, async (req, res) => {
 const payRateMessage = { error: 'Too many payment attempts. Please try again later.' }
 const payIpLimiter = rateLimit({
   windowMs: 15 * 60 * 1000, limit: 20, message: payRateMessage,
-  standardHeaders: true, legacyHeaders: false, keyGenerator: getClientIp, validate: false,
+  standardHeaders: true, legacyHeaders: false, keyGenerator: req => ipKeyGenerator(req.ip),
 })
 const payLinkLimiter = rateLimit({
   windowMs: 60 * 60 * 1000, limit: 100, message: payRateMessage,
@@ -8063,7 +8085,7 @@ app.get('/api/portals/:token/shot-list', async (req, res) => {
   } catch (err) { res.status(500).json({ error: 'Server error' }) }
 })
 
-app.post('/api/portals/:token/shot-list', async (req, res) => {
+app.post('/api/portals/:token/shot-list', emailIpLimiter, emailTargetLimiter('token', 20), async (req, res) => {
   const { shots, client_notes } = req.body
   try {
     const clientRes = await pool.query(
@@ -8225,7 +8247,7 @@ app.get('/api/portals/:token/timeline', async (req, res) => {
   } catch (err) { res.status(500).json({ error: 'Server error' }) }
 })
 
-app.post('/api/portals/:token/timeline/approve', async (req, res) => {
+app.post('/api/portals/:token/timeline/approve', emailIpLimiter, emailTargetLimiter('token', 10), async (req, res) => {
   try {
     const clientRes = await pool.query(
       'SELECT c.id, c.name, c.portal_token, u.email as photographer_email, u.full_name as photographer_name, u.business_name FROM clients c JOIN users u ON u.id=c.user_id WHERE c.portal_token=$1',
@@ -8421,7 +8443,7 @@ app.get('/api/proposals/:token/public', async (req, res) => {
   } catch (err) { res.status(500).json({ error: 'Server error' }) }
 })
 
-app.post('/api/proposals/:token/accept', async (req, res) => {
+app.post('/api/proposals/:token/accept', emailIpLimiter, emailTargetLimiter('token', 10), async (req, res) => {
   const { selected_package_id } = req.body
   try {
     const proposalRes = await pool.query(
