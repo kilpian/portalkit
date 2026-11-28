@@ -2192,8 +2192,9 @@ async function sendTrialExpiryReminders() {
 }
 
 // Card-less trial lifecycle. `at` = days relative to trial_ends_at (day 14).
-// Each is sent once, inside a 2-day window, so a missed run or an old account
-// never gets a backlog of stale emails.
+// Each is sent once, inside a window of up to 2 days (cut short where the next
+// email becomes due), so a missed run or an old account never gets a backlog of
+// stale or overlapping emails.
 const CARDLESS_TRIAL_EMAILS = [
   { key: 'nc_day7', at: -7, subject: 'One week into your PortalKit trial',
     title: 'Halfway through your trial', cta: 'Upgrade when you\'re ready →',
@@ -2218,15 +2219,19 @@ const CARDLESS_TRIAL_EMAILS = [
 async function sendCardlessTrialEmails() {
   if (!resend) return
   const frontendUrl = process.env.FRONTEND_URL || 'https://getportalkit.com'
-  for (const e of CARDLESS_TRIAL_EMAILS) {
+  for (const [i, e] of CARDLESS_TRIAL_EMAILS.entries()) {
+    // Window: from the due day for up to 2 days, but never past the next email's
+    // due day, so day 13 ("ends tomorrow") can't go out once day 14 is due.
+    const next = CARDLESS_TRIAL_EMAILS[i + 1]
+    const until = next ? Math.min(e.at + 2, next.at) : e.at + 2
     const due = await pool.query(`
       SELECT u.id, u.email, u.full_name FROM users u
       WHERE u.plan = 'trial' AND u.stripe_subscription_id IS NULL AND u.trial_ends_at IS NOT NULL
         AND NOT ($3::boolean AND COALESCE(u.marketing_opt_out, false))
         AND NOW() >= u.trial_ends_at + make_interval(days => $1::int)
-        AND NOW() <  u.trial_ends_at + make_interval(days => $1::int + 2)
+        AND NOW() <  u.trial_ends_at + make_interval(days => $4::int)
         AND NOT EXISTS (SELECT 1 FROM reminders_sent rs WHERE rs.client_id IS NULL AND rs.reminder_type = $2 || '_' || u.id::text)
-    `, [e.at, e.key, !!e.marketing])
+    `, [e.at, e.key, !!e.marketing, until])
     for (const u of due.rows) {
       // Claim the flag BEFORE sending: a crash can skip one email, never double-send it.
       const claim = await pool.query(
