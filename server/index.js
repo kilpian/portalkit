@@ -20,6 +20,7 @@ import crypto from 'crypto'
 import dns from 'dns'
 import net from 'net'
 import sanitizeHtml from 'sanitize-html'
+import { payLinkChargeAmount, invoicePaidInFull } from './pricing.js'
 import { S3Client, PutObjectCommand, DeleteObjectCommand } from '@aws-sdk/client-s3'
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner'
 import { GetObjectCommand } from '@aws-sdk/client-s3'
@@ -895,9 +896,18 @@ async function markInvoicePaidAndNotify(meta, amountCents) {
   const invoiceId = meta?.invoice_id
   if (!invoiceId) return { updated: false }
 
+  // Only a payment covering the invoice's current amount marks it paid.
+  const current = await pool.query('SELECT amount_cents FROM invoices WHERE id=$1', [invoiceId])
+  if (!current.rows.length) return { updated: false }
+  if (!invoicePaidInFull(current.rows[0].amount_cents, amountCents)) {
+    await alertAdmin(`Invoice ${invoiceId} payment does not match its amount`, {
+      'Invoice ID': invoiceId, 'Invoice amount (cents)': current.rows[0].amount_cents, 'Paid (cents)': amountCents,
+    }, 'The invoice was NOT marked paid. Check the payment in Stripe and the invoice amount.')
+    return { updated: false, mismatch: true }
+  }
   const result = await pool.query(
-    "UPDATE invoices SET status='paid', paid_at=NOW() WHERE id=$1 AND status != 'paid' RETURNING *",
-    [invoiceId]
+    "UPDATE invoices SET status='paid', paid_at=NOW() WHERE id=$1 AND status != 'paid' AND amount_cents <= $2 RETURNING *",
+    [invoiceId, amountCents]
   ).catch(e => { console.error('Invoice paid update failed:', e); return { rowCount: 0 } })
 
   const amountStr = (amountCents / 100).toLocaleString('en-US', { style: 'currency', currency: 'USD' })
@@ -6598,7 +6608,8 @@ app.post('/api/portals/:token/invoices/:invoiceId/confirm', async (req, res) => 
       return res.status(403).json({ error: 'This payment does not match the requested invoice.' })
     }
 
-    const { updated, invoice } = await markInvoicePaidAndNotify(pi.metadata, pi.amount)
+    const { updated, invoice, mismatch } = await markInvoicePaidAndNotify(pi.metadata, pi.amount)
+    if (mismatch) return res.status(409).json({ error: 'This payment does not cover the current invoice amount. Your photographer has been notified.' })
     res.json({ success: true, alreadyProcessed: !updated, invoice: invoice || null })
   } catch (err) {
     console.error('Invoice payment confirm error:', err)
@@ -8018,20 +8029,9 @@ app.post('/api/pay/:token/charge', publicCors, payIpLimiter, payLinkLimiter, asy
     if (!link.stripe_connect_enabled || !link.stripe_connect_id || !stripe) {
       return res.status(400).json({ error: 'Payments not configured' })
     }
-    // Fixed links: the database amount is authoritative and the client's amount is ignored.
-    // Tip/custom links: the client chooses, subject to min_amount_cents (and Stripe's 50c floor / max).
-    let amount
-    if (link.link_type === 'fixed') {
-      amount = link.amount_cents
-      if (!Number.isInteger(amount) || amount < 50) return res.status(400).json({ error: 'Payment link has no valid amount' })
-    } else {
-      amount = amount_cents
-      const min = Math.max(50, link.min_amount_cents || 0)
-      if (!Number.isInteger(amount) || amount < min) {
-        return res.status(400).json({ error: `Amount must be at least ${(min / 100).toFixed(2)} USD` })
-      }
-      if (amount > 99999999) return res.status(400).json({ error: 'Amount too large' })
-    }
+    // Fixed links use the stored amount (the client's is ignored); tip/custom links are bounded.
+    const { amount, error } = payLinkChargeAmount(link, amount_cents)
+    if (error) return res.status(400).json({ error })
     const pi = await stripe.paymentIntents.create({
       amount,
       currency: 'usd',
