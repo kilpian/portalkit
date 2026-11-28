@@ -17,10 +17,9 @@ if (POSTHOG_KEY) {
     capture_pageview: true,
     capture_pageleave: true,
     autocapture: true,
-    session_recording: {
-      maskAllInputs: true,
-      maskInputOptions: { password: true },
-    },
+    // No session replay. Masking stays on in case recording is ever enabled remotely.
+    disable_session_recording: true,
+    session_recording: { maskAllInputs: true },
   })
 }
 

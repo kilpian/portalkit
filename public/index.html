@@ -7,6 +7,8 @@
     posthog.init('phc_U4cipkkx7GEyDel6W3r4qsevhrqkZMPSxSh4lxsXKEr', {
       api_host: 'https://us.i.posthog.com',
       person_profiles: 'identified_only',
+      disable_session_recording: true,
+      session_recording: { maskAllInputs: true },
     })
   </script>
 
@@ -85,7 +87,7 @@
   </script>
 
   <!-- Security -->
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline' https://js.stripe.com https://www.googletagmanager.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src 'self' data: https://images.pexels.com https://ui-avatars.com; connect-src 'self' https://api.stripe.com; frame-src https://js.stripe.com;">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline' https://js.stripe.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src 'self' data: https://images.pexels.com https://ui-avatars.com; connect-src 'self' https://api.stripe.com; frame-src https://js.stripe.com;">
   <meta http-equiv="X-Frame-Options" content="SAMEORIGIN">
   <meta name="referrer" content="strict-origin-when-cross-origin">
 
