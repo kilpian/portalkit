@@ -1730,14 +1730,8 @@ async function initDb() {
       await pool.query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS is_admin BOOLEAN DEFAULT false`).catch(() => {})
       await pool.query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS subscription_status TEXT`).catch(() => {})
 
-      // Permanent admin account — never charged, never downgraded
-      await pool.query(`
-        UPDATE users SET
-          is_admin = TRUE,
-          subscription_status = 'active',
-          plan = 'pro'
-        WHERE email = 'derauzoma@gmail.com'
-      `).catch(() => {})
+      // Admin flag follows ADMIN_EMAILS. No plan override: admins are billed like anyone else.
+      await pool.query('UPDATE users SET is_admin = (LOWER(email) = ANY($1))', [ADMIN_EMAIL_LIST]).catch(() => {})
 
       await pool.query(`
         CREATE TABLE IF NOT EXISTS product_feedback (
@@ -3281,14 +3275,18 @@ async function requireAuth(req, res, next) {
       return res.status(401).json({ error: 'Unauthorized' })
     }
 
+    // authorizedParties rejects session tokens minted for other origins (azp claim).
     const payload = await verifyToken(token, {
       secretKey: process.env.CLERK_SECRET_KEY,
-      skipJwksCache: true,
+      authorizedParties: allowedOrigins,
     })
 
     const clerkId = payload.sub
     const clerkUser = await clerk.users.getUser(clerkId)
-    const email = clerkUser.emailAddresses[0]?.emailAddress
+    // The primary address, not emailAddresses[0]; relinking also needs it verified.
+    const primary = clerkUser.emailAddresses.find(e => e.id === clerkUser.primaryEmailAddressId)
+    const email = primary?.emailAddress
+    const emailVerified = primary?.verification?.status === 'verified'
     const fullName = `${clerkUser.firstName || ''} ${clerkUser.lastName || ''}`.trim() || email?.split('@')[0] || 'User'
 
     console.log('Auth/me called')
@@ -3303,6 +3301,10 @@ async function requireAuth(req, res, next) {
       const byEmail = email ? await pool.query('SELECT * FROM users WHERE email=$1', [email]) : { rows: [] }
       console.log('By email:', byEmail.rows.length, 'records found')
 
+      if (byEmail.rows.length > 0 && !emailVerified) {
+        // Never hand an existing account (and its billing) to an unverified address.
+        return res.status(403).json({ error: 'email_unverified', message: 'Please verify your email address to continue.' })
+      }
       if (byEmail.rows.length > 0) {
         console.log('Re-signup detected - relinking account')
         // Relink the new Clerk identity only. Plan, trial_ends_at and Stripe
@@ -3753,20 +3755,7 @@ app.get('/api/export/data', requireAuth, async (req, res) => {
 // ── AUTH ──────────────────────────────────────────────────────
 
 app.get('/api/auth/me', requireAuth, async (req, res) => {
-  const user = req.user
-  if (user.email === 'derauzoma@gmail.com') {
-    // 'active' (not 'pro') because every plan-gating check in the app —
-    // lib/plan.ts's isSubscribed()/hasAccess(), DashboardLayout's isPaid,
-    // and this same check used to live inline in Settings — only recognizes
-    // the literal string 'active'. 'pro' silently failed all of them.
-    return res.json({
-      ...user,
-      plan: 'active',
-      subscription_status: 'active',
-      is_admin: true,
-    })
-  }
-  res.json(user)
+  res.json(req.user)
 })
 
 // Track referral code after signup (called by frontend once with ref from localStorage)
@@ -3864,7 +3853,7 @@ app.post('/api/feedback', requireAuth, async (req, res) => {
       resend.emails.send({
         from: 'PortalKit <hello@mail.getportalkit.com>',
         reply_to: 'hello@getportalkit.com',
-        to: 'derauzoma@gmail.com',
+        to: ADMIN_EMAIL_LIST,
         subject: `Product feedback: ${sentimentLabel} — ${req.user.business_name || req.user.full_name || req.user.email}`,
         html: emailTemplate({
           title: 'New product feedback',
