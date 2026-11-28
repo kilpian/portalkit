@@ -3,7 +3,7 @@ import { createPortal } from 'react-dom'
 import { useSearchParams } from 'react-router-dom'
 import { usePortalAuth } from '../context/AuthContext'
 import { useApi, UPGRADE_TO_ADD } from '../lib/api'
-import { trialDaysLeft, isCardlessTrial, isTrialReadOnly } from '../lib/plan'
+import { trialDaysLeft, isCardlessTrial, isTrialReadOnly, freeUntil } from '../lib/plan'
 
 // Opens the plan picker from anywhere (Settings, nudge, emails via ?upgrade=1).
 export const openCheckout = () => window.dispatchEvent(new Event('pk:open-checkout'))
@@ -58,7 +58,7 @@ function chargeDate(trialEndsAt?: string) {
   if (!trialEndsAt) return null
   const t = new Date(trialEndsAt).getTime()
   if (t <= Date.now() + 49 * 3600e3) return null
-  return new Date(t).toLocaleDateString('en-US', { month: 'long', day: 'numeric', year: 'numeric', timeZone: 'UTC' })
+  return freeUntil(trialEndsAt)
 }
 
 type PickerMode = 'upgrade' | 'nudge' | 'write'
@@ -110,7 +110,7 @@ function CheckoutPicker({ onClose, mode, trialEndsAt }: { onClose: () => void; m
         </button>
         <p style={{ marginTop: 10, fontSize: 12, color: 'var(--text-dim)', textAlign: 'center', lineHeight: 1.5 }}>
           {later
-            ? `You won't be charged until ${later}. Then ${PLANS[cycle].amount} every ${PLANS[cycle].period} until you cancel.`
+            ? `Free until ${later}. Then ${PLANS[cycle].amount} every ${PLANS[cycle].period} until you cancel.`
             : `${PLANS[cycle].amount} today, then ${PLANS[cycle].amount} every ${PLANS[cycle].period} until you cancel.`} Renews automatically. Cancel anytime. See our{' '}
           <a href="/terms" target="_blank" rel="noopener noreferrer" style={{ color: 'var(--green)' }}>Terms</a>.
         </p>
@@ -198,7 +198,7 @@ export default function TrialBanner() {
         <span>
           {expired
             ? 'Your free trial has ended. Your data is safe and read-only. You can still view and export it.'
-            : `${days} day${days === 1 ? '' : 's'} left in your free trial.`}
+            : user?.trial_ends_at ? `Free until ${freeUntil(user.trial_ends_at)}.` : 'Your free trial is active.'}
         </span>
         <button onClick={() => setPicker('upgrade')} style={{
           fontSize: 12, fontWeight: 700, padding: strong ? '6px 14px' : '4px 12px', borderRadius: 6, cursor: 'pointer', whiteSpace: 'nowrap',

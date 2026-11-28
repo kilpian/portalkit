@@ -30,6 +30,12 @@ export function hasAccess(user: PlanUser | null): boolean {
   return isTrialActive(user) || isSubscribed(user)
 }
 
+// "Dec 12": the trial end as a date, in UTC like the date in Stripe Checkout's
+// text, so the banner, picker and Checkout never disagree on a day count.
+export function freeUntil(iso: string | Date): string {
+  return new Date(iso).toLocaleDateString('en-US', { month: 'short', day: 'numeric', timeZone: 'UTC' })
+}
+
 export function trialDaysLeft(user: PlanUser | null): number {
   if (!user?.trial_ends_at) return 14
   const diff = new Date(user.trial_ends_at).getTime() - Date.now()
