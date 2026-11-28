@@ -13,7 +13,7 @@ import multer from 'multer'
 import { fileTypeFromBuffer } from 'file-type'
 import ExcelJS from 'exceljs'
 import Papa from 'papaparse'
-import archiver from 'archiver'
+import { ZipArchive } from 'archiver'
 import bcrypt from 'bcryptjs'
 import fs from 'fs'
 import crypto from 'crypto'
@@ -3936,7 +3936,7 @@ app.get('/api/export/data', requireAuth, async (req, res) => {
     res.setHeader('Content-Type', 'application/zip')
     res.setHeader('Content-Disposition', `attachment; filename="portalkit-data-export-${dateStamp}.zip"`)
 
-    const archive = archiver('zip', { zlib: { level: 9 } })
+    const archive = new ZipArchive({ zlib: { level: 9 } })
     archive.on('error', err => {
       console.error('Data export archive error:', err)
       if (!res.headersSent) res.status(500).end()
