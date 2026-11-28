@@ -221,6 +221,43 @@ app.use(cors({
   allowedHeaders: ['Content-Type', 'Authorization', 'x-admin-secret', 'x-gallery-password', 'x-clerk-auth-token'],
 }))
 
+// The plan follows Stripe's subscription status — never the event type alone.
+// incomplete means the first payment hasn't succeeded: no change, no access granted.
+function planForSubStatus(status) {
+  if (status === 'active' || status === 'trialing') return 'active'
+  if (status === 'past_due' || status === 'unpaid') return 'grace'
+  if (status === 'canceled' || status === 'incomplete_expired' || status === 'paused') return 'cancelled'
+  return null
+}
+
+// Apply a Stripe subscription's status to its user. Matches on the stored
+// subscription id first, then metadata.user_id, then the customer. A fallback
+// match never downgrades a user who is on a different subscription.
+async function applySubscriptionStatus(sub, billingCycle = null) {
+  const plan = planForSubStatus(sub.status)
+  if (!plan) return
+  let { rows } = await pool.query('SELECT id, stripe_subscription_id FROM users WHERE stripe_subscription_id=$1', [sub.id])
+  if (!rows.length) {
+    ({ rows } = await pool.query(
+      'SELECT id, stripe_subscription_id FROM users WHERE id::text=$1 OR stripe_customer_id=$2 ORDER BY (id::text=$1) DESC LIMIT 1',
+      [sub.metadata?.user_id || '', sub.customer]))
+    const other = rows[0]?.stripe_subscription_id
+    if (rows.length && plan !== 'active' && other && other !== sub.id && other !== 'manual_activation') return
+  }
+  const u = rows[0]
+  if (!u) return
+  await pool.query(
+    `UPDATE users SET plan=$1, stripe_subscription_id=$2, stripe_customer_id=COALESCE(stripe_customer_id, $3),
+       billing_cycle=COALESCE($4, billing_cycle),
+       plan_activated_at=CASE WHEN $1='active' THEN COALESCE(plan_activated_at, NOW()) ELSE plan_activated_at END,
+       grace_period_ends_at=CASE WHEN $1='grace' THEN COALESCE(grace_period_ends_at, NOW() + INTERVAL '7 days')
+                                 WHEN $1='active' THEN NULL ELSE grace_period_ends_at END
+     WHERE id=$5`,
+    [plan, sub.id, sub.customer, billingCycle, u.id]
+  )
+  console.log(`💳 User ${u.id} plan=${plan} from ${sub.id} status=${sub.status}`)
+}
+
 // Webhook must be before express.json() to get raw body
 app.post('/api/stripe/webhook',
   express.raw({ type: 'application/json' }),
@@ -260,41 +297,58 @@ app.post('/api/stripe/webhook',
         case 'checkout.session.completed': {
           const session = event.data.object
           const { userId, billingCycle } = session.metadata || {}
-          if (userId) {
-            await pool.query(
-              'UPDATE users SET plan=$1, stripe_subscription_id=$2, billing_cycle=COALESCE($4, billing_cycle), plan_activated_at=COALESCE(plan_activated_at, NOW()) WHERE id=$3',
-              ['active', session.subscription, userId, billingCycle || null]
-            )
-            console.log(`User ${userId} subscribed`)
+          if (userId && session.subscription) {
+            const sub = await stripe.subscriptions.retrieve(session.subscription)
+            if (!sub.metadata?.user_id) sub.metadata = { ...sub.metadata, user_id: userId }
+            await applySubscriptionStatus(sub, billingCycle || null)
           }
           break
         }
-        case 'customer.subscription.created': {
+        case 'customer.subscription.created':
+        case 'customer.subscription.updated':
+        case 'customer.subscription.deleted': {
           const sub = event.data.object
-          const subUserId = sub.metadata?.user_id
-          let rowsUpdated = 0
-          if (subUserId) {
-            const r = await pool.query(
-              'UPDATE users SET plan=$1, stripe_subscription_id=$2, stripe_customer_id=$4, plan_activated_at=COALESCE(plan_activated_at, NOW()) WHERE id=$3',
-              ['active', sub.id, subUserId, sub.customer]
-            )
-            rowsUpdated = r.rowCount ?? 0
-          }
-          if (!rowsUpdated) {
+          await applySubscriptionStatus(sub)
+          if (event.type !== 'customer.subscription.deleted') break
+          // Cancellation side effects: forfeit any in-flight referral reward and email the user.
+          const { rows: [u] } = await pool.query('SELECT id, email, full_name FROM users WHERE stripe_subscription_id=$1', [sub.id])
+          if (u) {
             await pool.query(
-              'UPDATE users SET plan=$1, stripe_subscription_id=$2, plan_activated_at=COALESCE(plan_activated_at, NOW()) WHERE stripe_customer_id=$3',
-              ['active', sub.id, sub.customer]
-            )
+              `UPDATE referrals SET status='forfeited' WHERE referred_user_id=$1 AND status='awaiting_reward'`,
+              [u.id]
+            ).catch(err => console.error('Referral forfeit (cancellation) error:', err.message))
+          }
+          if (u && resend) {
+            try {
+              await resend.emails.send({
+                from: 'PortalKit <hello@mail.getportalkit.com>',
+                reply_to: "hello@getportalkit.com",
+                to: u.email,
+                subject: 'Your PortalKit subscription has been cancelled',
+                html: emailTemplate({
+                  title: 'Subscription Cancelled',
+                  preheader: 'Your PortalKit subscription has ended.',
+                  body: `<h2 style="font-size:22px;color:#1A1208;margin:0 0 12px;">Subscription cancelled</h2><p style="color:#6B5E4A;line-height:1.6;margin:0 0 16px;">Hi ${escapeHtml(u.full_name?.split(' ')[0]) || 'there'}, your PortalKit subscription has been cancelled. You can resubscribe at any time to regain access to your client portals.</p>`,
+                  ctaText: 'Resubscribe →',
+                  ctaUrl: `${process.env.FRONTEND_URL || 'https://getportalkit.com'}/dashboard/settings`,
+                  footerNote: 'PortalKit by Kilpian LLC',
+                }),
+              })
+            } catch (emailErr) {
+              console.error('Cancellation email error:', emailErr)
+            }
           }
           break
         }
         case 'invoice.payment_succeeded': {
           const inv = event.data.object
           console.log('💳 Webhook: invoice.payment_succeeded for customer:', inv.customer, 'amount_paid:', inv.amount_paid, 'billing_reason:', inv.billing_reason)
-          await pool.query(
-            'UPDATE users SET plan=$1, plan_activated_at=COALESCE(plan_activated_at, NOW()) WHERE stripe_customer_id=$2',
-            ['active', inv.customer]
-          ).catch(() => {})
+          // A paid subscription invoice (including the past-due one that ends grace)
+          // re-syncs the plan from the subscription's real status.
+          const invSubId = inv.parent?.subscription_details?.subscription || inv.subscription
+          if (invSubId && inv.status === 'paid') {
+            await applySubscriptionStatus(await stripe.subscriptions.retrieve(invSubId))
+          }
 
           const userResult = await pool.query(
             'SELECT id, email, full_name, booking_username, trial_ends_at FROM users WHERE stripe_customer_id=$1',
@@ -430,7 +484,10 @@ ${firstCharge}<p style="color:#6B5E4A;line-height:1.7;margin:0 0 20px;font-size:
           console.warn(`Payment failed for customer ${inv.customer}: ${inv.id}`)
           // Set grace period instead of immediately cancelling
           await pool.query(
-            "UPDATE users SET plan='grace', grace_period_ends_at=NOW() + INTERVAL '7 days' WHERE stripe_customer_id=$1",
+            `UPDATE users SET plan='grace',
+               grace_period_ends_at=CASE WHEN plan='grace' THEN COALESCE(grace_period_ends_at, NOW() + INTERVAL '7 days')
+                                         ELSE NOW() + INTERVAL '7 days' END
+             WHERE stripe_customer_id=$1 AND plan IN ('active', 'grace')`,
             [inv.customer]
           ).catch(e => console.error('Grace period update failed:', e))
           if (resend && stripe) {
@@ -468,56 +525,6 @@ ${firstCharge}<p style="color:#6B5E4A;line-height:1.7;margin:0 0 20px;font-size:
             } catch (emailErr) {
               console.error('Payment failed email error:', emailErr)
             }
-          }
-          break
-        }
-        case 'customer.subscription.deleted': {
-          const sub = event.data.object
-          console.log('💳 Webhook: customer.subscription.deleted for subscription:', sub.id)
-          const cancelResult = await pool.query(
-            'UPDATE users SET plan=$1 WHERE stripe_subscription_id=$2 RETURNING id, email, full_name',
-            ['cancelled', sub.id]
-          )
-          const u = cancelResult.rows[0]
-
-          // A cancellation during the 5-day hold forfeits any in-flight
-          // referral reward for this account — see processReferralRewards.
-          if (u) {
-            await pool.query(
-              `UPDATE referrals SET status='forfeited' WHERE referred_user_id=$1 AND status='awaiting_reward'`,
-              [u.id]
-            ).catch(err => console.error('Referral forfeit (cancellation) error:', err.message))
-          }
-
-          if (u && resend) {
-            try {
-              await resend.emails.send({
-                from: 'PortalKit <hello@mail.getportalkit.com>',
-                reply_to: "hello@getportalkit.com",
-                to: u.email,
-                subject: 'Your PortalKit subscription has been cancelled',
-                html: emailTemplate({
-                  title: 'Subscription Cancelled',
-                  preheader: 'Your PortalKit subscription has ended.',
-                  body: `<h2 style="font-size:22px;color:#1A1208;margin:0 0 12px;">Subscription cancelled</h2><p style="color:#6B5E4A;line-height:1.6;margin:0 0 16px;">Hi ${escapeHtml(u.full_name?.split(' ')[0]) || 'there'}, your PortalKit subscription has been cancelled. You can resubscribe at any time to regain access to your client portals.</p>`,
-                  ctaText: 'Resubscribe →',
-                  ctaUrl: `${process.env.FRONTEND_URL || 'https://getportalkit.com'}/dashboard/settings`,
-                  footerNote: 'PortalKit by Kilpian LLC',
-                }),
-              })
-            } catch (emailErr) {
-              console.error('Cancellation email error:', emailErr)
-            }
-          }
-          break
-        }
-        case 'customer.subscription.updated': {
-          const sub = event.data.object
-          if (sub.status === 'active') {
-            await pool.query(
-              'UPDATE users SET plan=$1, plan_activated_at=COALESCE(plan_activated_at, NOW()) WHERE stripe_subscription_id=$2',
-              ['active', sub.id]
-            )
           }
           break
         }
@@ -4277,25 +4284,45 @@ app.post('/api/stripe/confirm-setup', requireAuth, async (req, res) => {
     // immediate === activate-now flow (expired trial / upgrade modal): bill now, plan='active'.
     if (immediate) {
       const existingSub = req.user.stripe_subscription_id
-      const hasRealSubscription = existingSub && existingSub !== 'manual_activation'
+      // A canceled/expired subscription can't be revived; those users get a new one below.
+      const current = existingSub && existingSub !== 'manual_activation'
+        ? await stripe.subscriptions.retrieve(existingSub).catch(() => null) : null
+      const hasRealSubscription = current && !['canceled', 'incomplete_expired'].includes(current.status)
       if (hasRealSubscription) {
-        await stripe.subscriptions.update(existingSub, {
+        // New card on the existing subscription. Leaving grace requires the past-due
+        // invoice to actually be paid; the plan then follows the subscription status.
+        let sub = await stripe.subscriptions.update(existingSub, {
           default_payment_method: paymentMethodId,
+          expand: ['latest_invoice'],
         })
-        await pool.query("UPDATE users SET plan='active', billing_cycle=$1, plan_activated_at=COALESCE(plan_activated_at, NOW()) WHERE id=$2", [billingCycle, req.user.id])
+        if (sub.latest_invoice?.status === 'open') {
+          await stripe.invoices.pay(sub.latest_invoice.id, { payment_method: paymentMethodId }).catch(e =>
+            console.error(`💳 Past-due invoice payment failed for user ${req.user.id}:`, e.message))
+          sub = await stripe.subscriptions.retrieve(existingSub)
+        }
+        await applySubscriptionStatus(sub, billingCycle)
+        if (sub.status !== 'active' && sub.status !== 'trialing') {
+          return res.status(402).json({ error: 'Your card was saved, but the payment did not go through. Please try a different card.' })
+        }
         console.log(`💳 Subscription reactivated for user ${req.user.id}: ${existingSub}`)
         return res.json({ success: true, subscription: existingSub })
       }
-      const subscription = await stripe.subscriptions.create({
-        customer: customerId,
-        items: [{ price: priceId }],
-        default_payment_method: paymentMethodId,
-        metadata: { user_id: String(req.user.id), billing_cycle: billingCycle },
-      })
-      await pool.query(
-        'UPDATE users SET stripe_subscription_id=$1, plan=$2, billing_cycle=$3 WHERE id=$4',
-        [subscription.id, 'active', billingCycle, req.user.id]
-      )
+      // error_if_incomplete: Stripe throws instead of creating an unpaid subscription,
+      // so a declined card or unfinished 3-D Secure never yields access.
+      let subscription
+      try {
+        subscription = await stripe.subscriptions.create({
+          customer: customerId,
+          items: [{ price: priceId }],
+          default_payment_method: paymentMethodId,
+          payment_behavior: 'error_if_incomplete',
+          metadata: { user_id: String(req.user.id), billing_cycle: billingCycle },
+        })
+      } catch (e) {
+        console.error(`💳 Subscription create failed for user ${req.user.id}:`, e.message)
+        return res.status(402).json({ error: 'The payment did not go through. Please try a different card.' })
+      }
+      await applySubscriptionStatus(subscription, billingCycle)
       console.log(`💳 Subscription activated for user ${req.user.id}: ${subscription.id}`)
       return res.json({ success: true, subscription: subscription.id })
     }
