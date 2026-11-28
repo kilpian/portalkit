@@ -1108,6 +1108,7 @@ async function initDb() {
       await pool.query('ALTER TABLE users ADD COLUMN IF NOT EXISTS upgrade_nudge_at TIMESTAMPTZ').catch(() => {})
       await pool.query('ALTER TABLE users ADD COLUMN IF NOT EXISTS marketing_opt_out BOOLEAN DEFAULT false').catch(() => {})
       await pool.query('ALTER TABLE users ADD COLUMN IF NOT EXISTS cancel_requested_at TIMESTAMPTZ').catch(() => {})
+      await pool.query('ALTER TABLE users ADD COLUMN IF NOT EXISTS age_confirmed_at TIMESTAMPTZ').catch(() => {})
       await pool.query('ALTER TABLE trials_used ADD COLUMN IF NOT EXISTS extended_at TIMESTAMPTZ').catch(() => {})
 
       await pool.query(`ALTER TABLE contracts ADD COLUMN IF NOT EXISTS signed_by_name TEXT;`).catch(() => {})
@@ -3317,6 +3318,10 @@ async function requireAuth(req, res, next) {
         console.log('Account relinked:', updated.rows[0]?.plan, 'onboarding:', updated.rows[0]?.onboarding_completed)
         req.user = updated.rows[0]
       } else {
+        // 18+ attestation from the signup checkbox (Clerk unsafeMetadata). No account without it.
+        if (!clerkUser.unsafeMetadata?.age_confirmed_at) {
+          return res.status(403).json({ error: 'age_confirmation_required', message: 'Please confirm you are 18 or older.' })
+        }
         console.log('Creating new user')
         const base = ((email || '').split('@')[0]).toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 30) || 'photographer'
         let bookingUsername = base
@@ -3336,8 +3341,8 @@ async function requireAuth(req, res, next) {
             )
           : await pool.query(`SELECT NOW() + INTERVAL '14 days' AS trial_ends_at`)
         const newUser = await pool.query(
-          `INSERT INTO users (clerk_id, email, full_name, plan, trial_ends_at, onboarding_completed, booking_username, referral_code)
-           VALUES ($1, $2, $3, 'trial', $6, FALSE, $4, $5)
+          `INSERT INTO users (clerk_id, email, full_name, plan, trial_ends_at, onboarding_completed, booking_username, referral_code, age_confirmed_at)
+           VALUES ($1, $2, $3, 'trial', $6, FALSE, $4, $5, NOW())
            RETURNING *`,
           [clerkId, email, fullName, bookingUsername, referralCode, trial.rows[0].trial_ends_at]
         )

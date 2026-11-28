@@ -3,6 +3,7 @@ import type { ReactNode } from 'react'
 import { useUser, useClerk, useAuth as useClerkAuth } from "@clerk/react"
 import posthog from 'posthog-js'
 import API_BASE, { type PortalUser } from '../lib/api'
+import { AgeGate } from '../components/AgeConfirm'
 
 interface PortalAuthContextType {
   user: PortalUser | null
@@ -26,6 +27,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   // pages) can't tell those two states apart and briefly renders as if the
   // real admin were logged out, until the fetch resolves.
   const [userLoaded, setUserLoaded] = useState(false)
+  // Server refused to create the account: no 18+ confirmation on the Clerk user.
+  const [ageRequired, setAgeRequired] = useState(false)
 
   const fetchUser = useCallback(async (retries = 3) => {
     try {
@@ -34,6 +37,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         headers: { Authorization: `Bearer ${token}` }
       })
       const data = await res.json()
+      if (data.error === 'age_confirmation_required') {
+        setAgeRequired(true)
+        setUserLoaded(true)
+        return
+      }
+      setAgeRequired(false)
       if (data.id) {
         setPortalUser(data)
         setUserLoaded(true)
@@ -88,6 +97,14 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const updateUser = useCallback((updated: PortalUser) => {
     setPortalUser(updated)
   }, [])
+
+  const confirmAge = useCallback(async () => {
+    if (!clerkUser) return
+    await clerkUser.update({ unsafeMetadata: { ...clerkUser.unsafeMetadata, age_confirmed_at: new Date().toISOString() } })
+    await fetchUser(0)
+  }, [clerkUser, fetchUser])
+
+  if (ageRequired && clerkUser) return <AgeGate onConfirm={confirmAge} onSignOut={signOut} />
 
   return (
     <PortalAuthContext.Provider value={{

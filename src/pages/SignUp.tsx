@@ -1,8 +1,10 @@
-import { useEffect } from 'react'
+import { useEffect, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { SignUp } from "@clerk/react"
+import { AgeCheckbox } from '../components/AgeConfirm'
 
 export default function SignUpPage() {
+  const [ageOk, setAgeOk] = useState(false)
   useEffect(() => {
     const params = new URLSearchParams(window.location.search)
     const ref = params.get('ref')
@@ -40,7 +42,19 @@ export default function SignUpPage() {
         <p style={{ textAlign: 'center', fontSize: 'var(--text-sm)', fontWeight: 600, color: 'var(--green)', marginBottom: 16 }}>
           14 day free trial, no credit card required
         </p>
+        <div style={{ marginBottom: 16 }}>
+          <AgeCheckbox checked={ageOk} onChange={setAgeOk} />
+        </div>
+        {/* The signup form only appears once the box is ticked; the confirmation
+            rides along as Clerk unsafeMetadata and the server refuses to create
+            an account without it. */}
+        {!ageOk ? (
+          <p style={{ textAlign: 'center', fontSize: 'var(--text-sm)', color: 'var(--text-dim)', padding: '24px 0' }}>
+            Tick the box above to create your account.
+          </p>
+        ) : (
         <SignUp
+          unsafeMetadata={{ age_confirmed_at: new Date().toISOString() }}
           routing="path"
           path="/signup"
           forceRedirectUrl="/dashboard"
@@ -82,6 +96,7 @@ export default function SignUpPage() {
             },
           }}
         />
+        )}
         </div>
       </main>
 
