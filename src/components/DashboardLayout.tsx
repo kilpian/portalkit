@@ -3,7 +3,7 @@ import { NavLink, Outlet, useNavigate, useLocation } from 'react-router-dom'
 import { useUser } from "@clerk/react"
 import { usePortalAuth } from '../context/AuthContext'
 import { useApi } from '../lib/api'
-import { trialDaysLeft } from '../lib/plan'
+import { trialDaysLeft, freeUntil } from '../lib/plan'
 import Onboarding from '../pages/dashboard/Onboarding'
 import NotificationBell from './NotificationBell'
 import TrialBanner from './TrialBanner'
@@ -427,7 +427,7 @@ export default function DashboardLayout() {
               ) : (
                 <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: 11, fontWeight: 600, padding: '3px 10px', borderRadius: 99, background: 'rgba(201,168,76,0.14)', color: '#C9A84C', border: '1px solid rgba(201,168,76,0.28)' }}>
                   <span className="pk-pulse-dot" style={{ width: 6, height: 6, borderRadius: '50%', background: '#C9A84C', flexShrink: 0 }} />
-                  {days > 0 ? `${days}d trial` : 'Expired'}
+                  {days > 0 ? (portalUser?.trial_ends_at ? `Free until ${freeUntil(portalUser.trial_ends_at)}` : 'Free trial') : 'Expired'}
                 </span>
               )}
             </div>

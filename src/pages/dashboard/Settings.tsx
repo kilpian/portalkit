@@ -5,7 +5,7 @@ import { loadConnectAndInitialize } from '@stripe/connect-js'
 import type { StripeConnectInstance } from '@stripe/connect-js'
 import { usePortalAuth } from '../../context/AuthContext'
 import { useApi } from '../../lib/api'
-import { trialDaysLeft, isSubscribed, isCardlessTrial } from '../../lib/plan'
+import { trialDaysLeft, isSubscribed, isCardlessTrial, freeUntil } from '../../lib/plan'
 import { openCheckout } from '../../components/TrialBanner'
 import UpgradeModal from '../../components/UpgradeModal'
 import ConfirmModal from '../../components/ConfirmModal'
@@ -121,7 +121,7 @@ export default function Settings() {
   // an account can have plan='active' while Stripe's subscription status is
   // still 'trialing'). trial_ends_at is the field that actually tracks
   // whether Stripe will charge today, so it's what the switch-plan modals
-  // below need — same field already driving the "X days left" copy above.
+  // below need — same field already driving the trial copy below.
   const isTrialing = days > 0
 
   useEffect(() => {
@@ -669,7 +669,9 @@ export default function Settings() {
               ) : (
                 <p style={{ fontSize: 14, color: 'var(--text-muted)' }}>
                   {days > 0
-                    ? <><strong style={{ color: 'var(--text-primary)' }}>{days} day{days === 1 ? '' : 's'}</strong> left on your trial.</>
+                    ? (user?.trial_ends_at
+                        ? <>Free until <strong style={{ color: 'var(--text-primary)' }}>{freeUntil(user.trial_ends_at)}</strong>.</>
+                        : 'Your free trial is active.')
                     : 'Your trial has expired.'
                   }
                   {' '}Upgrade to keep full access.
