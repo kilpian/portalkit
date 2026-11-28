@@ -2,9 +2,9 @@ import { useState } from 'react'
 
 // Required 18+ / Terms checkbox. Used on the signup page and as a fallback gate
 // for accounts that reached the app without confirming (e.g. OAuth from sign-in).
-export function AgeCheckbox({ checked, onChange }: { checked: boolean; onChange: (v: boolean) => void }) {
+export function AgeCheckbox({ checked, onChange, centered = false }: { checked: boolean; onChange: (v: boolean) => void; centered?: boolean }) {
   return (
-    <label style={{ display: 'flex', alignItems: 'flex-start', gap: 10, fontSize: 'var(--text-sm)', color: '#374151', lineHeight: 1.5, cursor: 'pointer' }}>
+    <label style={{ display: 'flex', alignItems: 'flex-start', justifyContent: centered ? 'center' : 'flex-start', gap: 10, fontSize: 'var(--text-sm)', color: '#374151', lineHeight: 1.5, cursor: 'pointer' }}>
       <input type="checkbox" required checked={checked} onChange={e => onChange(e.target.checked)}
         style={{ marginTop: 3, accentColor: '#1B4332', width: 16, height: 16, flexShrink: 0 }} />
       <span>

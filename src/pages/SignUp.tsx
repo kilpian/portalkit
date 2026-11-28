@@ -1,10 +1,51 @@
-import { useEffect, useState } from 'react'
-import { Link } from 'react-router-dom'
+import { useEffect, useRef, useState } from 'react'
+import { Link, useLocation } from 'react-router-dom'
 import { SignUp } from "@clerk/react"
 import { AgeCheckbox } from '../components/AgeConfirm'
 
+// The tick survives Clerk's own sub-routes (/signup/verify-email-address, ...)
+// and reloads within the tab.
+const AGE_KEY = 'pk_signup_age_confirmed_at'
+const readAge = () => { try { return sessionStorage.getItem(AGE_KEY) } catch { return null } }
+
+// Clerk buttons that start an account: the primary Continue button and the
+// Google/other social buttons. Plain links (Sign in) and inputs stay usable.
+const STARTS_SIGNUP = 'button[type="submit"], .cl-formButtonPrimary, [class*="cl-socialButtons"] button, button[class*="cl-socialButtons"]'
+
 export default function SignUpPage() {
-  const [ageOk, setAgeOk] = useState(false)
+  const [ageAt, setAgeAt] = useState<string | null>(readAge)
+  const [nudge, setNudge] = useState(false)
+  const formRef = useRef<HTMLDivElement>(null)
+  // Only the first step needs the tick; verification and later steps never get blocked.
+  const onFirstStep = /^\/signup\/?$/.test(useLocation().pathname)
+
+  const setAgeOk = (ok: boolean) => {
+    const at = ok ? new Date().toISOString() : null
+    try { if (at) sessionStorage.setItem(AGE_KEY, at); else sessionStorage.removeItem(AGE_KEY) } catch { /* storage blocked: state still works */ }
+    setAgeAt(at)
+    if (ok) setNudge(false)
+  }
+
+  // Clerk renders its own form, so block from outside: a capture-phase listener
+  // on the wrapper runs before Clerk's handlers and stops the submit/click.
+  // The server still refuses to create an account without the confirmation.
+  useEffect(() => {
+    const el = formRef.current
+    if (!el || !onFirstStep || ageAt) return
+    const block = (e: Event) => {
+      const t = e.target as Element | null
+      if (e.type === 'click' && !t?.closest?.(STARTS_SIGNUP)) return
+      e.preventDefault()
+      e.stopPropagation()
+      setNudge(true)
+    }
+    el.addEventListener('click', block, true)
+    el.addEventListener('submit', block, true)
+    return () => {
+      el.removeEventListener('click', block, true)
+      el.removeEventListener('submit', block, true)
+    }
+  }, [onFirstStep, ageAt])
   useEffect(() => {
     const params = new URLSearchParams(window.location.search)
     const ref = params.get('ref')
@@ -31,7 +72,7 @@ export default function SignUpPage() {
       </header>
 
       <main style={{ flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '48px 24px', background: '#FDFAF5', minHeight: 'calc(100vh - 70px)' }}>
-        <div style={{ width: '100%', maxWidth: '480px' }}>
+        <div style={{ width: '100%', maxWidth: '480px', display: 'flex', flexDirection: 'column', alignItems: 'center' }}>
         {/*
           MANUAL CLERK SETUP REQUIRED:
           1. Go to clerk.com → your app → User & Authentication → Email, Phone, Username
@@ -42,19 +83,21 @@ export default function SignUpPage() {
         <p style={{ textAlign: 'center', fontSize: 'var(--text-sm)', fontWeight: 600, color: 'var(--green)', marginBottom: 16 }}>
           14 day free trial, no credit card required
         </p>
-        <div style={{ marginBottom: 16 }}>
-          <AgeCheckbox checked={ageOk} onChange={setAgeOk} />
-        </div>
-        {/* The signup form only appears once the box is ticked; the confirmation
-            rides along as Clerk unsafeMetadata and the server refuses to create
-            an account without it. */}
-        {!ageOk ? (
-          <p style={{ textAlign: 'center', fontSize: 'var(--text-sm)', color: 'var(--text-dim)', padding: '24px 0' }}>
-            Tick the box above to create your account.
-          </p>
-        ) : (
+        {onFirstStep && (
+          <div style={{ marginBottom: 16, width: '100%' }}>
+            <AgeCheckbox centered checked={!!ageAt} onChange={setAgeOk} />
+            {nudge && (
+              <p role="alert" style={{ textAlign: 'center', color: '#A32D2D', fontSize: 'var(--text-sm)', fontWeight: 600, marginTop: 8 }}>
+                Please confirm you are 18 or older to continue.
+              </p>
+            )}
+          </div>
+        )}
+        {/* Always rendered. The confirmation rides along as Clerk unsafeMetadata
+            (only once ticked); the server refuses to create an account without it. */}
+        <div ref={formRef} style={{ width: '100%', display: 'flex', justifyContent: 'center' }}>
         <SignUp
-          unsafeMetadata={{ age_confirmed_at: new Date().toISOString() }}
+          unsafeMetadata={ageAt ? { age_confirmed_at: ageAt } : undefined}
           routing="path"
           path="/signup"
           forceRedirectUrl="/dashboard"
@@ -71,8 +114,11 @@ export default function SignUpPage() {
               borderRadius: '8px',
             },
             elements: {
-              rootBox: { width: '100%' },
+              // Clerk's card has a fixed width; center it inside the full-width root.
+              rootBox: { width: '100%', display: 'flex', justifyContent: 'center' },
+              cardBox: { margin: '0 auto' },
               card: {
+                margin: '0 auto',
                 backgroundColor: '#FDFAF5',
                 boxShadow: 'none',
                 border: '1px solid #E8E0D0',
@@ -96,7 +142,7 @@ export default function SignUpPage() {
             },
           }}
         />
-        )}
+        </div>
         </div>
       </main>
 
