@@ -1,4 +1,5 @@
 import { useState, useEffect, useRef, type ButtonHTMLAttributes } from 'react'
+import { createPortal } from 'react-dom'
 import { useSearchParams } from 'react-router-dom'
 import { usePortalAuth } from '../context/AuthContext'
 import { useApi, UPGRADE_TO_ADD } from '../lib/api'
@@ -28,6 +29,8 @@ const PLANS = {
 } as const
 
 // Dialog basics: focus first control, trap Tab, Escape closes, focus returns on unmount.
+// Dialogs render into document.body so no layout ancestor can clip or out-stack the
+// fixed full-screen backdrop.
 function useDialog(onClose: () => void) {
   const ref = useRef<HTMLDivElement>(null)
   useEffect(() => {
@@ -82,7 +85,7 @@ function CheckoutPicker({ onClose, mode, trialEndsAt }: { onClose: () => void; m
     }
   }
 
-  return (
+  return createPortal(
     <div ref={ref} role="dialog" aria-modal="true" aria-labelledby="pk-checkout-title" style={{ position: 'fixed', inset: 0, zIndex: 10000, background: 'rgba(0,0,0,0.6)', display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 16 }}>
       <div className="card" style={{ padding: '32px 28px', maxWidth: 420, width: '100%', position: 'relative' }}>
         <button onClick={onClose} aria-label="Close" style={{ position: 'absolute', top: 12, right: 14, background: 'none', border: 'none', fontSize: 22, color: 'var(--text-dim)', cursor: 'pointer' }}>×</button>
@@ -114,15 +117,15 @@ function CheckoutPicker({ onClose, mode, trialEndsAt }: { onClose: () => void; m
         {error && <p role="alert" style={{ color: '#A32D2D', fontSize: 13, marginTop: 8, textAlign: 'center' }}>{error}</p>}
       </div>
     </div>
-  )
+  , document.body)
 }
 
 // Shown once per browser session when a card-less trial has ended. The dashboard
 // stays visible behind it, dimmed (no blur), since the data is real and read-only.
 function ExpiryModal({ onClose, onUpgrade }: { onClose: () => void; onUpgrade: () => void }) {
   const ref = useDialog(onClose)
-  return (
-    <div ref={ref} role="dialog" aria-modal="true" aria-labelledby="pk-expiry-title" aria-describedby="pk-expiry-desc" style={{ position: 'fixed', inset: 0, zIndex: 9999, background: 'rgba(0,0,0,0.45)', display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 16 }}>
+  return createPortal(
+    <div ref={ref} role="dialog" aria-modal="true" aria-labelledby="pk-expiry-title" aria-describedby="pk-expiry-desc" style={{ position: 'fixed', inset: 0, zIndex: 9999, background: 'rgba(0,0,0,0.4)', display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 16 }}>
       <div className="card" style={{ padding: '32px 28px', maxWidth: 420, width: '100%', textAlign: 'center' }}>
         <h2 id="pk-expiry-title" style={{ fontFamily: 'var(--font-display)', fontSize: 24, fontWeight: 800, color: 'var(--green)', marginBottom: 8 }}>Your trial ended</h2>
         <p id="pk-expiry-desc" style={{ fontSize: 15, color: 'var(--text-dim)', marginBottom: 16, lineHeight: 1.5 }}>Your clients and files are safe.</p>
@@ -131,7 +134,7 @@ function ExpiryModal({ onClose, onUpgrade }: { onClose: () => void; onUpgrade: (
         <button onClick={onClose} className="btn btn-ghost" style={{ width: '100%' }}>View read only</button>
       </div>
     </div>
-  )
+  , document.body)
 }
 
 export default function TrialBanner() {
