@@ -3388,44 +3388,36 @@ async function requireAuth(req, res, next) {
     // Real names/emails/contract content never leave the server (no F12 bypass).
     const blurReadRoutes = ['/api/clients', '/api/contracts', '/api/invoices', '/api/messages', '/api/files', '/api/dashboard/stats']
 
-    if (req.user.plan === 'trial' && req.user.trial_ends_at && new Date() > new Date(req.user.trial_ends_at)) {
-      // First 60 days after expiry: real data, read-only (any GET) + export.
-      // After that: the redacted teaser below. Nothing is ever deleted here.
-      const readOnly = Date.now() < new Date(req.user.trial_ends_at).getTime() + TRIAL_READ_ONLY_DAYS * 864e5
-      if (readOnly) req.trialReadOnly = true
-      else req.trialExpired = true
-      // Reads pass through so handlers can return real (read-only window) or redacted data; writes & everything else are blocked.
-      const allowedRead = req.method === 'GET' && (readOnly || blurReadRoutes.includes(req.path))
-      if (!isExempt && !allowedRead) {
+    // Allow list. Full access: active, a trial before trial_ends_at, grace before
+    // grace_period_ends_at. Read-only: the 60 days after a trial ends (any GET +
+    // export). Every other state — NULL plan, unknown values, free, cancelled,
+    // expired, a trial/grace with no end date, grace past its end — is denied.
+    // After the read-only window, the redacted teaser reads (placeholder data
+    // only, no real records) still render the locked dashboard. Nothing is deleted.
+    const { plan } = req.user
+    const now = Date.now()
+    const trialEnd = req.user.trial_ends_at ? new Date(req.user.trial_ends_at).getTime() : null
+    const graceEnd = req.user.grace_period_ends_at ? new Date(req.user.grace_period_ends_at).getTime() : null
+    const fullAccess = plan === 'active'
+      || (plan === 'trial' && trialEnd !== null && now <= trialEnd)
+      || (plan === 'grace' && graceEnd !== null && now <= graceEnd)
+    const endedTrial = !fullAccess && plan === 'trial' && trialEnd !== null
+    const readOnly = endedTrial && now < trialEnd + TRIAL_READ_ONLY_DAYS * 864e5
+    if (endedTrial) { if (readOnly) req.trialReadOnly = true; else req.trialExpired = true }
+    if (!fullAccess && !isExempt) {
+      if (endedTrial) {
+        if (req.method === 'GET' && (readOnly || blurReadRoutes.includes(req.path))) return next()
         return res.status(402).json({
           error: 'Trial expired',
           message: 'Your 14-day trial has ended. Please upgrade to continue.',
           upgradeRequired: true,
         })
       }
-    }
-
-    // Non-paying plans get no data at all (frontend shows an upgrade overlay).
-    if (['free', 'expired', 'cancelled'].includes(req.user.plan)) {
-      if (!isExempt) {
-        return res.status(402).json({
-          error: 'Subscription required',
-          message: 'Please upgrade to a paid plan to continue.',
-          upgradeRequired: true,
-        })
-      }
-    }
-
-    if (req.user.plan === 'grace' && req.user.grace_period_ends_at) {
-      if (new Date() > new Date(req.user.grace_period_ends_at)) {
-        if (!isExempt) {
-          return res.status(402).json({
-            error: 'Payment failed',
-            message: 'Please update your payment method to continue.',
-            upgradeRequired: true,
-          })
-        }
-      }
+      return res.status(402).json({
+        error: plan === 'grace' ? 'Payment failed' : 'Subscription required',
+        message: plan === 'grace' ? 'Please update your payment method to continue.' : 'Please upgrade to a paid plan to continue.',
+        upgradeRequired: true,
+      })
     }
 
     next()

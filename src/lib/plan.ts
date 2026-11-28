@@ -11,8 +11,8 @@ export function isCardlessTrial(user: PlanUser | null): boolean {
 
 export function isTrialActive(user: PlanUser | null): boolean {
   if (!user) return false
-  if (user.plan === 'active') return false
-  if (!user.trial_ends_at) return true
+  // Mirrors the server allow list: a trial needs an end date in the future.
+  if (user.plan !== 'trial' || !user.trial_ends_at) return false
   return new Date(user.trial_ends_at) > new Date()
 }
 
