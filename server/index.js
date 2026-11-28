@@ -17,6 +17,9 @@ import archiver from 'archiver'
 import bcrypt from 'bcryptjs'
 import fs from 'fs'
 import crypto from 'crypto'
+import dns from 'dns'
+import net from 'net'
+import sanitizeHtml from 'sanitize-html'
 import { S3Client, PutObjectCommand, DeleteObjectCommand } from '@aws-sdk/client-s3'
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner'
 import { GetObjectCommand } from '@aws-sdk/client-s3'
@@ -206,10 +209,7 @@ const allowedOrigins = [
   'https://www.getportalkit.com',
   'https://portalkit.vercel.app',
   'https://portalkit-one.vercel.app',
-  'http://localhost:5173',
-  'http://localhost:5174',
-  'http://localhost:5175',
-  'http://localhost:5176',
+  ...(process.env.NODE_ENV === 'production' ? [] : ['http://localhost:5173', 'http://localhost:5174', 'http://localhost:5175', 'http://localhost:5176']),
 ]
 
 app.use(cors({
@@ -679,6 +679,12 @@ async function ownsClient(userId, clientId) {
 
 const newPaymentLinkToken = () => crypto.randomBytes(16).toString('hex')
 
+// Log the real error, send the client a generic one (no stack or provider details).
+function serverError(res, err) {
+  console.error('Server error:', err?.message || err)
+  return res.status(500).json({ error: 'Something went wrong. Please try again.' })
+}
+
 function getClientIp(req) {
   return req.ip || 'unknown'
 }
@@ -761,6 +767,17 @@ function sanitize(str) {
 // never meant to be an XSS guard, so every user-controlled string (names,
 // titles, notes, messages) must be escaped again at the point it's dropped
 // into markup.
+// RFC 6266/5987: ASCII fallback plus the exact UTF-8 name, so quotes or
+// non-ASCII characters in an upload's name can't break the header.
+function contentDisposition(name) {
+  const fallback = String(name || 'file').replace(/[^\x20-\x7e]|["\\]/g, '_')
+  return `attachment; filename="${fallback}"; filename*=UTF-8''${encodeURIComponent(name || 'file')}`
+}
+
+// brand_color lands in style attributes and the embed script: hex colors only.
+const HEX_COLOR = /^#[0-9a-fA-F]{6}$/
+function validBrandColor(c) { return typeof c === 'string' && HEX_COLOR.test(c) ? c : null }
+
 function escapeHtml(str) {
   if (str === null || str === undefined) return ''
   return String(str)
@@ -1131,6 +1148,14 @@ async function initDb() {
       await pool.query('ALTER TABLE users ADD COLUMN IF NOT EXISTS marketing_opt_out BOOLEAN DEFAULT false').catch(() => {})
       await pool.query('ALTER TABLE users ADD COLUMN IF NOT EXISTS cancel_requested_at TIMESTAMPTZ').catch(() => {})
       await pool.query('ALTER TABLE users ADD COLUMN IF NOT EXISTS age_confirmed_at TIMESTAMPTZ').catch(() => {})
+      // One-time: bcrypt any gallery password still stored in plaintext (pre-hashing rows).
+      try {
+        const legacy = await pool.query(`SELECT id, password FROM galleries WHERE password IS NOT NULL AND password <> '' AND password !~ '^\\$2[aby]\\$[0-9]{2}\\$'`)
+        for (const g of legacy.rows) {
+          await pool.query('UPDATE galleries SET password=$1 WHERE id=$2 AND password=$3', [await bcrypt.hash(g.password, 10), g.id, g.password])
+        }
+        if (legacy.rowCount) console.log(`🔒 Hashed ${legacy.rowCount} legacy plaintext gallery password(s)`)
+      } catch (e) { console.error('Gallery password migration failed:', e.message) }
       await pool.query('ALTER TABLE trials_used ADD COLUMN IF NOT EXISTS extended_at TIMESTAMPTZ').catch(() => {})
 
       await pool.query(`ALTER TABLE contracts ADD COLUMN IF NOT EXISTS signed_by_name TEXT;`).catch(() => {})
@@ -2741,7 +2766,7 @@ async function sendColdOutreach() {
         await new Promise(r => setTimeout(r, 2000))
 
       } catch (err) {
-        console.error(`Cold send failed for ${contact.email}:`,
+        console.error(`Cold send failed for contact ${contact.id}:`,
           err.message)
         await pool.query(
           `UPDATE cold_contacts SET status='bounced'
@@ -2796,6 +2821,45 @@ const SKIP_DOMAINS = [
   'bing.com', 'duckduckgo.com', 'maps.', 'medium.com', 'quora.com',
   'weddingrule.com', 'caratsandcake.com', 'wezoree.com', 'vogue.com'
 ]
+
+// Addresses the scraper must never reach: loopback, private, link-local (cloud
+// metadata), CGNAT, multicast, unspecified, and their IPv6 equivalents.
+// Separate lists per family: BlockList matches IPv4 addresses against IPv4-mapped
+// IPv6 subnets, so one shared list with ::ffff:0:0/96 would block every IPv4.
+const BLOCKED_V4 = new net.BlockList()
+for (const [a, p] of [['0.0.0.0', 8], ['10.0.0.0', 8], ['100.64.0.0', 10], ['127.0.0.0', 8], ['169.254.0.0', 16],
+  ['172.16.0.0', 12], ['192.0.0.0', 24], ['192.168.0.0', 16], ['198.18.0.0', 15], ['224.0.0.0', 3]]) BLOCKED_V4.addSubnet(a, p, 'ipv4')
+const BLOCKED_V6 = new net.BlockList()
+for (const [a, p] of [['::', 128], ['::1', 128], ['::ffff:0:0', 96], ['64:ff9b::', 96], ['fc00::', 7], ['fe80::', 10], ['ff00::', 8]]) BLOCKED_V6.addSubnet(a, p, 'ipv6')
+
+async function assertPublicHttpUrl(raw) {
+  const url = new URL(raw)
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') throw new Error(`blocked scheme ${url.protocol}`)
+  const host = url.hostname.replace(/^\[|\]$/g, '')
+  const addrs = net.isIP(host) ? [{ address: host, family: net.isIP(host) }] : await dns.promises.lookup(host, { all: true })
+  for (const { address, family } of addrs) {
+    // IPv4-mapped/NAT64 IPv6 forms are blocked wholesale (no legitimate site needs them).
+    if (family === 6 ? BLOCKED_V6.check(address, 'ipv6') : BLOCKED_V4.check(address, 'ipv4')) {
+      throw new Error(`blocked private address for ${host}`)
+    }
+  }
+  return url
+}
+
+// fetch() for third-party URLs: http(s) only, public addresses only, redirects
+// followed by hand (max 3) so each hop is re-checked.
+// ponytail: DNS is resolved separately from fetch, so a rebinding host could still
+// swap addresses between check and connect; pin the IP with a custom agent if that matters.
+async function safeFetch(raw, opts = {}, hops = 3) {
+  let url = await assertPublicHttpUrl(raw)
+  for (let i = 0; ; i++) {
+    const res = await fetch(url, { ...opts, redirect: 'manual' })
+    const loc = res.status >= 300 && res.status < 400 && res.headers.get('location')
+    if (!loc) return res
+    if (i >= hops) throw new Error('too many redirects')
+    url = await assertPublicHttpUrl(new URL(loc, url).href)
+  }
+}
 
 function isBusinessSiteUrl(url) {
   try {
@@ -2938,7 +3002,7 @@ async function findPhotographerEmails(city, state) {
       try {
         await new Promise(r => setTimeout(r, 600))
 
-        const siteRes = await fetch(url, {
+        const siteRes = await safeFetch(url, {
           signal: AbortSignal.timeout(7000),
           headers: {
             'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36'
@@ -2956,7 +3020,7 @@ async function findPhotographerEmails(city, state) {
         if (!emails.length) {
           try {
             const base = new URL(url).origin
-            const cRes = await fetch(`${base}/contact`, {
+            const cRes = await safeFetch(`${base}/contact`, {
               signal: AbortSignal.timeout(5000),
               headers: { 'User-Agent': 'Mozilla/5.0' }
             })
@@ -3482,6 +3546,9 @@ app.get('/api/test', (req, res) => {
 app.put('/api/users/me', requireAuth, async (req, res) => {
   console.log('PUT /api/users/me body keys:', Object.keys(req.body))
   const { full_name, business_name, logo_url, brand_color, onboarding_completed } = req.body
+  if (brand_color != null && brand_color !== '' && !validBrandColor(brand_color)) {
+    return res.status(400).json({ error: 'brand_color must be a hex color like #1B4332' })
+  }
   // 'logo_url' in req.body distinguishes "sent as null (remove)" from "not sent (keep)"
   const logoProvided = 'logo_url' in req.body
   const onboardingProvided = 'onboarding_completed' in req.body
@@ -4231,7 +4298,7 @@ app.post('/api/stripe/connect/account-session', requireAuth, async (req, res) =>
     })
   } catch (err) {
     console.error('Account session error:', { message: err.message, type: err.type, code: err.code })
-    res.status(500).json({ error: err.message || 'Failed to create account session' })
+    serverError(res, err)
   }
 })
 
@@ -4266,7 +4333,7 @@ app.post('/api/stripe/create-setup-intent', requireAuth, async (req, res) => {
     res.json({ clientSecret: setupIntent.client_secret, customerId })
   } catch (err) {
     console.error('Setup intent error:', err.message)
-    res.status(500).json({ error: err.message })
+    serverError(res, err)
   }
 })
 
@@ -4339,7 +4406,7 @@ app.post('/api/stripe/confirm-setup', requireAuth, async (req, res) => {
     res.status(400).json({ error: 'Trials no longer require a card. Use Upgrade to subscribe.' })
   } catch (err) {
     console.error('💳 Confirm setup error:', err)
-    res.status(500).json({ error: err.message })
+    serverError(res, err)
   }
 })
 
@@ -4367,7 +4434,7 @@ app.post('/api/stripe/switch-to-annual', requireAuth, async (req, res) => {
     res.json({ success: true })
   } catch (err) {
     console.error('💳 Switch to annual error:', err)
-    res.status(500).json({ error: err.message })
+    serverError(res, err)
   }
 })
 
@@ -4416,7 +4483,7 @@ app.post('/api/stripe/switch-to-monthly', requireAuth, async (req, res) => {
     res.json({ success: true })
   } catch (err) {
     console.error('💳 Switch to monthly error:', err)
-    res.status(500).json({ error: err.message })
+    serverError(res, err)
   }
 })
 
@@ -4997,7 +5064,7 @@ app.post('/api/import/confirm', requireAuth, importUpload.single('file'), async 
         Key: importR2Key,
         Body: req.file.buffer,
         ContentType: isZip ? 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' : 'text/csv',
-        ContentDisposition: `attachment; filename="${req.file.originalname}"`,
+        ContentDisposition: contentDisposition(req.file.originalname),
       }))
     } catch (err) {
       console.error('Import file R2 upload failed:', err.message)
@@ -5634,7 +5701,7 @@ app.post('/api/files/upload', requireAuth, upload.single('file'), async (req, re
         Key: storageKey,
         Body: req.file.buffer,
         ContentType: detectedMime,
-        ContentDisposition: `attachment; filename="${req.file.originalname}"`,
+        ContentDisposition: contentDisposition(req.file.originalname),
       }))
       storageUrl = await generateDownloadUrl(storageKey)
     } else {
@@ -5880,7 +5947,7 @@ app.put('/api/galleries/:id', requireAuth, async (req, res) => {
             footerNote: `Delivered by ${bizName} via PortalKit`,
           }),
         })
-        console.log(`📧 Gallery delivery email sent to ${prev.client_email}`)
+        console.log(`📧 Gallery delivery email sent for gallery ${prev.id}`)
       } catch (emailErr) {
         console.error('Gallery delivery email failed:', emailErr)
       }
@@ -6038,6 +6105,8 @@ app.post('/api/portals/:token/gallery/favorite/:fileId', async (req, res) => {
     if (!galleryResult.rows.length) return res.status(404).json({ error: 'Gallery not found' })
     const gallery_id = galleryResult.rows[0].id
     const file_id = parseInt(req.params.fileId)
+    const inGallery = await pool.query('SELECT 1 FROM files WHERE id=$1 AND gallery_id=$2', [file_id, gallery_id])
+    if (!inGallery.rows.length) return res.status(404).json({ error: 'Photo not found' })
     const existing = await pool.query(`SELECT id FROM gallery_favorites WHERE gallery_id=$1 AND file_id=$2 AND client_token=$3`, [gallery_id, file_id, req.params.token])
     if (existing.rows.length) {
       await pool.query(`DELETE FROM gallery_favorites WHERE gallery_id=$1 AND file_id=$2 AND client_token=$3`, [gallery_id, file_id, req.params.token])
@@ -6497,7 +6566,7 @@ app.post('/api/portals/:token/invoices/:invoiceId/pay', async (req, res) => {
     })
   } catch (err) {
     console.error('Portal payment intent error:', err)
-    res.status(500).json({ error: err.message })
+    serverError(res, err)
   }
 })
 
@@ -6525,7 +6594,7 @@ app.post('/api/portals/:token/invoices/:invoiceId/confirm', async (req, res) => 
     res.json({ success: true, alreadyProcessed: !updated, invoice: invoice || null })
   } catch (err) {
     console.error('Invoice payment confirm error:', err)
-    res.status(500).json({ error: err.message })
+    serverError(res, err)
   }
 })
 
@@ -6773,7 +6842,7 @@ app.get('/api/health', async (req, res) => {
       version: '1.0.0',
     })
   } catch (err) {
-    res.status(500).json({ status: 'error', db: 'disconnected', error: err.message })
+    res.status(500).json({ status: 'error', db: 'disconnected' })
   }
 })
 
@@ -7356,7 +7425,7 @@ app.post('/api/book/:username/book', emailIpLimiter, emailTargetLimiter('usernam
         html: emailTemplate({
           title: 'Booking Confirmed',
           preheader: `Your session with ${biz} is confirmed`,
-          body: `<h2 style="font-size:22px;color:#1A1208;margin:0 0 12px;">Your booking is confirmed! 🎉</h2><p style="color:#6B5E4A;line-height:1.6;margin:0 0 16px;">Hi ${escapeHtml(sanitize(client_name))}, your <strong>${escapeHtml(sessionTypeName)}</strong> with ${escapeHtml(biz)} has been confirmed.</p><p style="color:#6B5E4A;line-height:1.6;margin:0 0 8px;"><strong>Date:</strong> ${dateDisplay}</p><p style="color:#6B5E4A;line-height:1.6;margin:0 0 16px;"><strong>Time:</strong> ${start_time}</p>`,
+          body: `<h2 style="font-size:22px;color:#1A1208;margin:0 0 12px;">Your booking is confirmed! 🎉</h2><p style="color:#6B5E4A;line-height:1.6;margin:0 0 16px;">Hi ${escapeHtml(sanitize(client_name))}, your <strong>${escapeHtml(sessionTypeName)}</strong> with ${escapeHtml(biz)} has been confirmed.</p><p style="color:#6B5E4A;line-height:1.6;margin:0 0 8px;"><strong>Date:</strong> ${dateDisplay}</p><p style="color:#6B5E4A;line-height:1.6;margin:0 0 16px;"><strong>Time:</strong> ${escapeHtml(start_time)}</p>`,
           ctaText: null,
           ctaUrl: null,
           footerNote: `Booking confirmed by ${biz} via PortalKit`,
@@ -7371,7 +7440,7 @@ app.post('/api/book/:username/book', emailIpLimiter, emailTargetLimiter('usernam
         html: emailTemplate({
           title: 'New Booking',
           preheader: `${sanitize(client_name)} just booked a session`,
-          body: `<h2 style="font-size:22px;color:#1A1208;margin:0 0 12px;">New booking received!</h2><p style="color:#6B5E4A;line-height:1.6;margin:0 0 8px;"><strong>Client:</strong> ${escapeHtml(sanitize(client_name))} (${escapeHtml(client_email)})</p><p style="color:#6B5E4A;line-height:1.6;margin:0 0 8px;"><strong>Session:</strong> ${escapeHtml(sessionTypeName)}</p><p style="color:#6B5E4A;line-height:1.6;margin:0 0 8px;"><strong>Date:</strong> ${dateDisplay}</p><p style="color:#6B5E4A;line-height:1.6;margin:0 0 8px;"><strong>Time:</strong> ${start_time} – ${end_time}</p>${notes ? `<p style="color:#6B5E4A;line-height:1.6;margin:0 0 8px;"><strong>Notes:</strong> ${escapeHtml(sanitize(notes))}</p>` : ''}`,
+          body: `<h2 style="font-size:22px;color:#1A1208;margin:0 0 12px;">New booking received!</h2><p style="color:#6B5E4A;line-height:1.6;margin:0 0 8px;"><strong>Client:</strong> ${escapeHtml(sanitize(client_name))} (${escapeHtml(client_email)})</p><p style="color:#6B5E4A;line-height:1.6;margin:0 0 8px;"><strong>Session:</strong> ${escapeHtml(sessionTypeName)}</p><p style="color:#6B5E4A;line-height:1.6;margin:0 0 8px;"><strong>Date:</strong> ${dateDisplay}</p><p style="color:#6B5E4A;line-height:1.6;margin:0 0 8px;"><strong>Time:</strong> ${escapeHtml(start_time)} – ${escapeHtml(end_time)}</p>${notes ? `<p style="color:#6B5E4A;line-height:1.6;margin:0 0 8px;"><strong>Notes:</strong> ${escapeHtml(sanitize(notes))}</p>` : ''}`,
           ctaText: 'View Bookings →',
           ctaUrl: `${process.env.FRONTEND_URL || 'https://getportalkit.com'}/dashboard/booking`,
           footerNote: 'Sent by PortalKit',
@@ -7734,7 +7803,7 @@ app.put('/api/lead-form', requireAuth, async (req, res) => {
       ON CONFLICT (user_id) DO UPDATE SET
         headline=$2, subheadline=$3, fields=$4, brand_color=$5, active=$6
       RETURNING *
-    `, [req.userId, sanitize(headline) || 'Book a Session', sanitize(subheadline) || null, JSON.stringify(fields || []), brand_color || '#1B4332', active !== false])
+    `, [req.userId, sanitize(headline) || 'Book a Session', sanitize(subheadline) || null, JSON.stringify(fields || []), validBrandColor(brand_color) || '#1B4332', active !== false])
     res.json(result.rows[0])
   } catch (err) { res.status(500).json({ error: 'Server error' }) }
 })
@@ -8571,7 +8640,7 @@ app.post('/api/admin/affiliates', async (req, res) => {
       [name, email, affiliate_code.trim().toUpperCase(), commission_percent || 20]
     )
     res.json(result.rows[0])
-  } catch (err) { res.status(500).json({ error: err.message }) }
+  } catch (err) { serverError(res, err) }
 })
 
 app.patch('/api/admin/affiliates/:id', async (req, res) => {
@@ -8669,7 +8738,7 @@ app.get('/api/admin/audit/orphaned-subscriptions', async (req, res) => {
     })
   } catch (err) {
     console.error('Orphaned subscription audit error:', err)
-    res.status(500).json({ error: err.message })
+    serverError(res, err)
   }
 })
 
@@ -8677,7 +8746,7 @@ app.post('/api/admin/generate-content', requireAdmin, async (req, res) => {
   try {
     await generateAndScheduleWeeklyContent()
     res.json({ success: true })
-  } catch (err) { res.status(500).json({ error: err.message }) }
+  } catch (err) { serverError(res, err) }
 })
 
 // ── Blog (DB-backed dynamic posts) ────────────────────────────
@@ -8689,9 +8758,17 @@ function slugify(str) {
     .slice(0, 80) || 'post'
 }
 
+const BLOG_HTML_OPTIONS = {
+  allowedTags: [...sanitizeHtml.defaults.allowedTags, 'img', 'h1', 'h2'],
+  allowedAttributes: { a: ['href', 'title'], img: ['src', 'alt', 'title'] },
+  allowedSchemes: ['http', 'https', 'mailto'],
+}
+
 function renderBlogPost(post) {
-  const title = post.title || 'PortalKit Blog'
-  const description = (post.description || '').replace(/"/g, '&quot;')
+  const title = escapeHtml(post.title || 'PortalKit Blog')
+  const description = escapeHtml(post.description || '')
+  const slug = encodeURIComponent(post.slug || '')
+  const body = sanitizeHtml(post.html_body || '', BLOG_HTML_OPTIONS)
   return `<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -8699,7 +8776,7 @@ function renderBlogPost(post) {
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>${title} — PortalKit</title>
   <meta name="description" content="${description}" />
-  <link rel="canonical" href="https://getportalkit.com/blog/p/${post.slug}" />
+  <link rel="canonical" href="https://getportalkit.com/blog/p/${slug}" />
   <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
   <style>
     *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
@@ -8745,8 +8822,8 @@ function renderBlogPost(post) {
     <div class="breadcrumb"><a href="/blog">← Blog</a></div>
     <span class="tag">Guide</span>
     <h1>${title}</h1>
-    <div class="meta">${post.post_date || ''} · By the PortalKit Team</div>
-    ${post.html_body || ''}
+    <div class="meta">${escapeHtml(post.post_date || '')} · By the PortalKit Team</div>
+    ${body}
     <div class="cta-box">
       <h2>Try PortalKit free for 14 days</h2>
       <p>Client portals, contracts, invoicing, gallery delivery, shot lists, booking, and more — built for wedding photographers. From $29/month on the annual plan.</p>
@@ -8851,7 +8928,7 @@ Return ONLY valid JSON (no markdown fences) with these exact fields:
     res.json({ success: true, slug, title: data.title, url: `/blog/p/${slug}` })
   } catch (err) {
     console.error('Blog generate error:', err.message)
-    res.status(500).json({ error: err.message })
+    serverError(res, err)
   }
 })
 
@@ -8860,14 +8937,14 @@ app.post('/api/admin/generate-reddit-content', async (req, res) => {
   try {
     await monitorRedditAndGenerateContent()
     res.json({ success: true })
-  } catch (err) { res.status(500).json({ error: err.message }) }
+  } catch (err) { serverError(res, err) }
 })
 
 app.post('/api/admin/reddit-content', requireAdmin, async (req, res) => {
   try {
     await monitorRedditAndGenerateContent()
     res.json({ success: true })
-  } catch (err) { res.status(500).json({ error: err.message }) }
+  } catch (err) { serverError(res, err) }
 })
 
 app.get('/api/admin/generated-content', requireAdmin, async (req, res) => {
@@ -8882,7 +8959,7 @@ app.patch('/api/admin/generated-content/:id', requireAdmin, async (req, res) => 
     const { status } = req.body
     const result = await pool.query('UPDATE generated_content SET status=$1 WHERE id=$2 RETURNING *', [status, req.params.id])
     res.json(result.rows[0])
-  } catch (err) { res.status(500).json({ error: err.message }) }
+  } catch (err) { serverError(res, err) }
 })
 
 app.get('/api/admin/tool-leads', requireAdmin, async (req, res) => {
@@ -8961,7 +9038,7 @@ app.get('/api/admin/customers', requireAdmin, async (req, res) => {
     })
   } catch (err) {
     console.error('Admin customers error:', err.message)
-    res.status(500).json({ error: err.message })
+    serverError(res, err)
   }
 })
 
@@ -9021,7 +9098,7 @@ app.post('/api/admin/cold-contacts/import', requireAdmin, async (req, res) => {
 
     res.json({ added, skipped: skipped.length, skippedReasons })
   } catch (err) {
-    res.status(500).json({ error: err.message })
+    serverError(res, err)
   }
 })
 
@@ -9064,7 +9141,7 @@ app.get('/api/admin/cold-contacts/stats', requireAdmin, async (req, res) => {
       replies: replies.rows
     })
   } catch (err) {
-    res.status(500).json({ error: err.message })
+    serverError(res, err)
   }
 })
 
@@ -9083,7 +9160,7 @@ app.post('/api/admin/cold-suppression', async (req, res) => {
     )
     res.json({ success: true })
   } catch (err) {
-    res.status(500).json({ error: err.message })
+    serverError(res, err)
   }
 })
 
@@ -9108,7 +9185,7 @@ app.post('/api/admin/cold-send-test', requireAdmin, async (req, res) => {
     }
     res.json({ success: true, messageId: result.messageId })
   } catch (err) {
-    res.status(500).json({ error: err.message })
+    serverError(res, err)
   }
 })
 
@@ -9145,7 +9222,7 @@ app.get('/api/admin/generated-videos', requireAdmin, async (req, res) => {
     )
     res.json(rows)
   } catch (err) {
-    res.status(500).json({ error: err.message })
+    serverError(res, err)
   }
 })
 
@@ -9214,7 +9291,7 @@ Return ONLY a JSON object, no markdown, no explanation:
     return res.json({ captions })
   } catch (err) {
     console.error('📝 Caption generation error:', err.message)
-    return res.status(500).json({ error: err.message })
+    return serverError(res, err)
   }
 })
 
@@ -9249,7 +9326,7 @@ app.get('/api/admin/ip-bans', async (req, res) => {
   try {
     const { rows } = await pool.query('SELECT * FROM ip_bans ORDER BY banned_at DESC')
     res.json(rows)
-  } catch (err) { res.status(500).json({ error: err.message }) }
+  } catch (err) { serverError(res, err) }
 })
 
 app.post('/api/admin/ip-bans', async (req, res) => {
@@ -9266,7 +9343,7 @@ app.post('/api/admin/ip-bans', async (req, res) => {
     )
     console.log('🚫 Admin banned an IP')
     res.json(rows[0])
-  } catch (err) { res.status(500).json({ error: err.message }) }
+  } catch (err) { serverError(res, err) }
 })
 
 app.delete('/api/admin/ip-bans/:ip', async (req, res) => {
@@ -9277,7 +9354,7 @@ app.delete('/api/admin/ip-bans/:ip', async (req, res) => {
     failedLogins.delete(ip) // clear residual in-memory count so it can't silently re-trigger a new ban
     console.log('✅ Admin unbanned an IP')
     res.json({ success: true })
-  } catch (err) { res.status(500).json({ error: err.message }) }
+  } catch (err) { serverError(res, err) }
 })
 
 app.use((err, req, res, next) => {
