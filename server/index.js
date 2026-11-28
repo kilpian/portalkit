@@ -22,6 +22,7 @@ import net from 'net'
 import sanitizeHtml from 'sanitize-html'
 import { payLinkChargeAmount, invoicePaidInFull } from './pricing.js'
 import { findSchema, validateBody, EXEMPT, MULTIPART } from './schemas.js'
+import { slidingCounter, createThrottle } from './alerts.js'
 import { S3Client, PutObjectCommand, DeleteObjectCommand } from '@aws-sdk/client-s3'
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner'
 import { GetObjectCommand } from '@aws-sdk/client-s3'
@@ -131,6 +132,60 @@ const app = express()
 // X-Forwarded-For. req.ip is that address; anything further left is client-supplied.
 app.set('trust proxy', 1)
 const PORT = process.env.PORT || 3001
+
+// ── Security alerts to ADMIN_EMAILS, at most 1 email per type per 15 minutes ──
+const alertThrottled = createThrottle(15 * 60e3, alertAdmin)
+const failedLoginsPerIp = slidingCounter(10 * 60e3)
+const serverErrors = slidingCounter(5 * 60e3)
+
+// A failed sign-in as the server sees it: a forged/malformed session token, a
+// non-admin account on an admin route, or a wrong admin secret. 10+ from one IP
+// in 10 minutes emails the admins; the same failures feed the auto-ban.
+function recordAuthFailure(req, kind) {
+  const ip = req.ip || 'unknown'
+  const n = failedLoginsPerIp(ip)
+  if (n >= 10) {
+    alertThrottled('failed_logins', `${n} failed sign-ins from one IP in 10 minutes`, {
+      IP: ip, Failures: n, 'Latest kind': kind, Path: `${req.method} ${req.path}`,
+    }, 'Repeated authentication failures from a single address.')
+  }
+  recordLoginFailure(ip).catch(e => console.error('Auto-ban check failed:', e.message))
+}
+
+function adminSecretOk(req, provided) {
+  if (secureCompare(provided, process.env.ADMIN_SECRET)) return true
+  recordAuthFailure(req, 'wrong admin secret')
+  return false
+}
+
+// 5xx burst: 20+ server errors in 5 minutes (any route, webhooks included).
+app.use((req, res, next) => {
+  res.on('finish', () => {
+    if (res.statusCode < 500) return
+    const n = serverErrors('all')
+    if (n >= 20) {
+      alertThrottled('5xx_burst', `${n} server errors (5xx) in 5 minutes`, {
+        'Errors in window': n, 'Latest': `${res.statusCode} ${req.method} ${req.path}`,
+      }, 'Check Railway logs for the failing route.')
+    }
+  })
+  next()
+})
+
+// Admin route from an IP never seen on admin routes before (remembered in the DB).
+app.use((req, res, next) => {
+  if (!req.path.startsWith('/api/admin/')) return next()
+  const ip = req.ip || 'unknown'
+  pool.query(
+    'INSERT INTO admin_route_ips (ip, first_path) VALUES ($1, $2) ON CONFLICT (ip) DO NOTHING RETURNING ip',
+    [ip, `${req.method} ${req.path}`]
+  ).then(r => {
+    if (r.rowCount) alertThrottled('admin_new_ip', 'Admin route hit from a new IP', {
+      IP: ip, Route: `${req.method} ${req.path}`, 'User agent': String(req.headers['user-agent'] || '').slice(0, 200),
+    }, 'First request to an admin route from this address. If this was not you, rotate ADMIN_SECRET.')
+  }).catch(e => console.error('Admin IP check failed:', e.message))
+  next()
+})
 
 if (!process.env.DATABASE_URL) throw new Error('DATABASE_URL environment variable is required')
 if (!process.env.CLERK_SECRET_KEY) throw new Error('CLERK_SECRET_KEY environment variable is required')
@@ -279,10 +334,13 @@ app.post('/api/stripe/webhook',
           event = stripe.webhooks.constructEvent(req.body, sig, process.env.STRIPE_WEBHOOK_SECRET_CLI)
         } catch (err2) {
           console.error('Webhook error:', err2.message)
+          alertThrottled('webhook_signature', 'Stripe webhook signature check failed', { IP: req.ip, Error: err2.message.slice(0, 300) })
           return res.status(400).send('Webhook Error')
         }
       } else {
         console.error('Webhook error:', err.message)
+        alertThrottled('webhook_signature', 'Stripe webhook signature check failed', { IP: req.ip, Error: err.message.slice(0, 300) },
+          'Either someone is posting fake events, or STRIPE_WEBHOOK_SECRET no longer matches the Stripe endpoint.')
         return res.status(400).send('Webhook Error')
       }
     }
@@ -607,6 +665,7 @@ app.post('/api/webhooks/clerk',
       })
     } catch (err) {
       console.error('Clerk webhook verify error:', err.message)
+      alertThrottled('webhook_signature', 'Clerk webhook signature check failed', { IP: req.ip, Error: err.message.slice(0, 300) })
       return res.status(400).json({ error: 'Webhook verification failed' })
     }
     try {
@@ -749,6 +808,9 @@ async function recordLoginFailure(ip) {
       )
       failedLogins.delete(ip)
       console.log(`🚫 Auto-banned an IP for ${AUTO_BAN_HOURS}h after ${timestamps.length} failed attempts`)
+      alertThrottled('auto_ban', `IP auto-banned for ${AUTO_BAN_HOURS}h`, {
+        IP: ip, Reason: `${timestamps.length} failed auth attempts in 15 min`, 'Ban expires': expiresAt.toISOString(),
+      }, 'Lift it with DELETE /api/admin/ip-bans/:ip if this was a mistake.')
     } catch (err) {
       console.error('Auto-ban insert error:', err.message)
     }
@@ -1182,6 +1244,7 @@ async function initDb() {
       await pool.query('ALTER TABLE users ADD COLUMN IF NOT EXISTS marketing_opt_out BOOLEAN DEFAULT false').catch(() => {})
       await pool.query('ALTER TABLE users ADD COLUMN IF NOT EXISTS cancel_requested_at TIMESTAMPTZ').catch(() => {})
       await pool.query('ALTER TABLE users ADD COLUMN IF NOT EXISTS age_confirmed_at TIMESTAMPTZ').catch(() => {})
+      await pool.query(`CREATE TABLE IF NOT EXISTS admin_route_ips (ip TEXT PRIMARY KEY, first_path TEXT, first_seen TIMESTAMPTZ DEFAULT NOW())`).catch(() => {})
       // One-time: bcrypt any gallery password still stored in plaintext (pre-hashing rows).
       try {
         const legacy = await pool.query(`SELECT id, password FROM galleries WHERE password IS NOT NULL AND password <> '' AND password !~ '^\\$2[aby]\\$[0-9]{2}\\$'`)
@@ -3402,10 +3465,17 @@ async function requireAuth(req, res, next) {
     }
 
     // authorizedParties rejects session tokens minted for other origins (azp claim).
-    const payload = await verifyToken(token, {
-      secretKey: process.env.CLERK_SECRET_KEY,
-      authorizedParties: allowedOrigins,
-    })
+    let payload
+    try {
+      payload = await verifyToken(token, {
+        secretKey: process.env.CLERK_SECRET_KEY,
+        authorizedParties: allowedOrigins,
+      })
+    } catch (e) {
+      // Expired sessions are routine (a tab left open); anything else is a bad token.
+      if (e?.reason !== 'token-expired') recordAuthFailure(req, `invalid session token (${e?.reason || 'unknown'})`)
+      throw e
+    }
 
     const clerkId = payload.sub
     const clerkUser = await clerk.users.getUser(clerkId)
@@ -3569,6 +3639,7 @@ function requireAdmin(req, res, next) {
       .split(',').map(e => e.trim().toLowerCase()).filter(Boolean)
     const email = req.user?.email?.trim().toLowerCase()
     if (!email || !adminEmails.includes(email)) {
+      recordAuthFailure(req, 'non-admin account on admin route')
       return res.status(403).json({ error: 'Forbidden' })
     }
     next()
@@ -6910,7 +6981,7 @@ app.get('/api/test-email', requireAdmin, async (req, res) => {
 
 app.post('/api/admin/test-reminders', async (req, res) => {
   const secret = req.headers['x-admin-secret']
-  if (!secureCompare(secret, process.env.ADMIN_SECRET)) {
+  if (!adminSecretOk(req, secret)) {
     return res.status(401).json({ error: 'Unauthorized' })
   }
   try {
@@ -8603,7 +8674,7 @@ app.post('/api/proposals/:token/accept', emailIpLimiter, emailTargetLimiter('tok
 
 app.post('/api/admin/activate-account', async (req, res) => {
   const secret = req.headers['x-admin-secret']
-  if (!secureCompare(secret, process.env.ADMIN_SECRET)) return res.status(401).json({ error: 'Unauthorized' })
+  if (!adminSecretOk(req, secret)) return res.status(401).json({ error: 'Unauthorized' })
   const { email } = req.body
   const result = await pool.query(
     `UPDATE users SET onboarding_completed=true, plan='active', stripe_subscription_id=COALESCE(stripe_subscription_id, 'manual_activation') WHERE email=$1 RETURNING id, email, plan`,
@@ -8615,7 +8686,7 @@ app.post('/api/admin/activate-account', async (req, res) => {
 
 app.post('/api/admin/reset-account', async (req, res) => {
   const secret = req.headers['x-admin-secret']
-  if (!secureCompare(secret, process.env.ADMIN_SECRET)) {
+  if (!adminSecretOk(req, secret)) {
     return res.status(401).json({ error: 'Unauthorized' })
   }
   const { email } = req.body
@@ -8643,7 +8714,7 @@ app.post('/api/admin/reset-account', async (req, res) => {
 
 app.get('/api/admin/affiliates', async (req, res) => {
   const secret = req.headers['x-admin-secret']
-  if (!secureCompare(secret, process.env.ADMIN_SECRET)) return res.status(401).json({ error: 'Unauthorized' })
+  if (!adminSecretOk(req, secret)) return res.status(401).json({ error: 'Unauthorized' })
   try {
     const result = await pool.query('SELECT * FROM affiliates ORDER BY created_at DESC')
     const conversions = await pool.query('SELECT affiliate_id, COUNT(*) as count, SUM(commission_cents) as total FROM affiliate_conversions GROUP BY affiliate_id')
@@ -8660,7 +8731,7 @@ app.get('/api/admin/affiliates', async (req, res) => {
 
 app.post('/api/admin/affiliates', async (req, res) => {
   const secret = req.headers['x-admin-secret']
-  if (!secureCompare(secret, process.env.ADMIN_SECRET)) return res.status(401).json({ error: 'Unauthorized' })
+  if (!adminSecretOk(req, secret)) return res.status(401).json({ error: 'Unauthorized' })
   const { name, email, affiliate_code, commission_percent } = req.body
   if (!name || !email || !affiliate_code) return res.status(400).json({ error: 'name, email, and affiliate_code are required' })
   try {
@@ -8677,7 +8748,7 @@ app.post('/api/admin/affiliates', async (req, res) => {
 
 app.patch('/api/admin/affiliates/:id', async (req, res) => {
   const secret = req.headers['x-admin-secret']
-  if (!secureCompare(secret, process.env.ADMIN_SECRET)) return res.status(401).json({ error: 'Unauthorized' })
+  if (!adminSecretOk(req, secret)) return res.status(401).json({ error: 'Unauthorized' })
   const { status } = req.body
   try {
     const result = await pool.query('UPDATE affiliates SET status=$1 WHERE id=$2 RETURNING *', [status, req.params.id])
@@ -8693,7 +8764,7 @@ app.patch('/api/admin/affiliates/:id', async (req, res) => {
 // and approves/denies by hand (e.g. by updating status directly).
 app.get('/api/admin/referrals/flagged', async (req, res) => {
   const secret = req.headers['x-admin-secret']
-  if (!secureCompare(secret, process.env.ADMIN_SECRET)) return res.status(401).json({ error: 'Unauthorized' })
+  if (!adminSecretOk(req, secret)) return res.status(401).json({ error: 'Unauthorized' })
   try {
     const result = await pool.query(
       `SELECT r.id, r.status, r.flag_reason, r.flagged_at, r.payment_succeeded_at, r.card_fingerprint,
@@ -8712,7 +8783,7 @@ app.get('/api/admin/referrals/flagged', async (req, res) => {
 
 function checkAdminSecret(req, res) {
   const provided = req.headers['x-admin-secret']
-  const match = secureCompare(provided, process.env.ADMIN_SECRET)
+  const match = adminSecretOk(req, provided)
   if (!match) { res.status(401).json({ error: 'Unauthorized' }); return false }
   return true
 }
@@ -9390,10 +9461,13 @@ app.delete('/api/admin/ip-bans/:ip', async (req, res) => {
 })
 
 app.use((err, req, res, next) => {
-  console.error('Unhandled error:', err.message)
-  res.status(500).json({
-    error: 'Internal server error',
-    message: process.env.NODE_ENV === 'development' ? err.message : 'Something went wrong',
+  // Client mistakes (malformed JSON, body too large) keep their 4xx status so
+  // they don't count as server errors in the 5xx-burst alert.
+  const status = Number.isInteger(err.status) && err.status >= 400 && err.status < 500 ? err.status : 500
+  if (status === 500) console.error('Unhandled error:', err.message)
+  res.status(status).json({
+    error: status === 500 ? 'Internal server error' : 'Invalid request',
+    message: process.env.NODE_ENV === 'development' ? err.message : status === 500 ? 'Something went wrong' : undefined,
   })
 })
 
