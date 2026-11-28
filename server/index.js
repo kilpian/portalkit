@@ -128,6 +128,58 @@ if (!process.env.CLERK_SECRET_KEY) throw new Error('CLERK_SECRET_KEY environment
 if (!process.env.ADMIN_SECRET) throw new Error('ADMIN_SECRET environment variable is required')
 if (!process.env.ADMIN_EMAILS) throw new Error('ADMIN_EMAILS environment variable is required')
 
+// Admin recipients come from the ADMIN_EMAILS env var (comma-separated), never code.
+const ADMIN_EMAIL_LIST = process.env.ADMIN_EMAILS.split(',').map(e => e.trim().toLowerCase()).filter(Boolean)
+
+// Internal alert to the admins. Never throws: alerting must not break the caller.
+async function alertAdmin(subject, rows, note = '') {
+  console.error(`🚨 ${subject}`)
+  if (!resend) return
+  const table = Object.entries(rows).map(([k, v]) =>
+    `<tr><td style="padding:6px 0;font-weight:600;">${escapeHtml(k)}:</td><td>${escapeHtml(v ?? '—')}</td></tr>`).join('')
+  await resend.emails.send({
+    from: 'PortalKit <hello@mail.getportalkit.com>',
+    reply_to: 'hello@getportalkit.com',
+    to: ADMIN_EMAIL_LIST,
+    subject: `🚨 ${subject}`,
+    html: emailTemplate({
+      title: subject, preheader: subject,
+      body: `${note ? `<p style="font-size:14px;color:#374151;margin:0 0 12px;">${escapeHtml(note)}</p>` : ''}<table style="width:100%;border-collapse:collapse;font-size:14px;color:#374151;">${table}</table>`,
+      ctaText: null, ctaUrl: null, footerNote: 'PortalKit Internal Notification',
+    }),
+  }).catch(err => console.error('Admin alert email failed:', err.message))
+}
+
+// Subscription statuses Stripe can still charge (or is about to).
+const BILLABLE_SUB_STATUSES = new Set(['active', 'trialing', 'past_due', 'unpaid', 'incomplete', 'paused'])
+
+// Every Stripe subscription that can still bill this user. Stripe is the source of
+// truth, not users.stripe_subscription_id: that column has been wiped or overwritten
+// in the past (re-signup reset, admin reset/activate), which is how cancels and
+// deletions silently skipped Stripe while the card kept being charged.
+async function findBillableSubscriptions(user) {
+  const customerIds = new Set()
+  if (user.stripe_customer_id) customerIds.add(user.stripe_customer_id)
+  if (user.email) {
+    for await (const c of stripe.customers.list({ email: user.email, limit: 100 })) customerIds.add(c.id)
+  }
+  const subs = new Map()
+  for (const customer of customerIds) {
+    for await (const sub of stripe.subscriptions.list({ customer, status: 'all', limit: 100 })) {
+      if (BILLABLE_SUB_STATUSES.has(sub.status)) subs.set(sub.id, sub)
+    }
+  }
+  const dbSub = user.stripe_subscription_id
+  if (dbSub && dbSub !== 'manual_activation' && !subs.has(dbSub)) {
+    const sub = await stripe.subscriptions.retrieve(dbSub).catch(e => {
+      if (e.code === 'resource_missing') return null
+      throw e
+    })
+    if (sub && BILLABLE_SUB_STATUSES.has(sub.status)) subs.set(sub.id, sub)
+  }
+  return [...subs.values()]
+}
+
 function secureCompare(a, b) {
   const bufA = Buffer.from(String(a ?? ''))
   const bufB = Buffer.from(String(b ?? ''))
@@ -1048,6 +1100,7 @@ async function initDb() {
 
       await pool.query('ALTER TABLE users ADD COLUMN IF NOT EXISTS upgrade_nudge_at TIMESTAMPTZ').catch(() => {})
       await pool.query('ALTER TABLE users ADD COLUMN IF NOT EXISTS marketing_opt_out BOOLEAN DEFAULT false').catch(() => {})
+      await pool.query('ALTER TABLE users ADD COLUMN IF NOT EXISTS cancel_requested_at TIMESTAMPTZ').catch(() => {})
       await pool.query('ALTER TABLE trials_used ADD COLUMN IF NOT EXISTS extended_at TIMESTAMPTZ').catch(() => {})
 
       await pool.query(`ALTER TABLE contracts ADD COLUMN IF NOT EXISTS signed_by_name TEXT;`).catch(() => {})
@@ -3110,6 +3163,32 @@ async function processReferralRewards() {
 // Scheduled content generation/posting (weekly posts + X, Reddit monitor). Off unless set to 'true'.
 const CONTENT_AUTOMATION_ENABLED = process.env.CONTENT_AUTOMATION_ENABLED === 'true'
 
+// Daily: every Stripe subscription that is active or trialing must belong to a user
+// whose plan is active or trial. Anything else is someone billed without an account
+// (or with the wrong one) — email the admins the list.
+async function reconcileStripeSubscriptions() {
+  if (!stripe) return
+  const mismatches = []
+  for (const status of ['active', 'trialing']) {
+    for await (const sub of stripe.subscriptions.list({ status, limit: 100 })) {
+      const { rows } = await pool.query(
+        `SELECT id, plan FROM users WHERE stripe_subscription_id=$1 OR id::text=$2 OR stripe_customer_id=$3 LIMIT 1`,
+        [sub.id, sub.metadata?.user_id || '', sub.customer]
+      )
+      const u = rows[0]
+      if (!u || !['active', 'trial'].includes(u.plan)) {
+        mismatches.push(`${sub.id} (${sub.status}, customer ${sub.customer}): ${u ? `user ${u.id} has plan ${u.plan || 'NULL'}` : 'no matching user'}`)
+      }
+    }
+  }
+  console.log(`💳 Stripe reconciliation: ${mismatches.length} mismatch(es)`)
+  if (mismatches.length) {
+    await alertAdmin(`Stripe reconciliation: ${mismatches.length} subscription(s) without a matching paid/trial user`,
+      Object.fromEntries(mismatches.map((m, i) => [String(i + 1), m])),
+      'These subscriptions can bill a card but do not match a user on an active or trial plan. Check each in Stripe.')
+  }
+}
+
 async function runDailyJobs() {
   // Cron/outreach/email jobs touch real users (reminders, cold outreach,
   // content posting, referral rewards, ...) and must never run just because
@@ -3147,6 +3226,9 @@ async function runDailyJobs() {
     } catch (e) {
       console.error('Auto-purge dry run error:', e.message)
     }
+  }
+  if (hour === 5) {
+    await reconcileStripeSubscriptions().catch(e => alertAdmin('Stripe reconciliation job failed', { Error: e.message }))
   }
   if (hour === 13) {
     await sendColdOutreach().catch(e => console.error('Cold outreach:', e.message))
@@ -3419,40 +3501,28 @@ app.put('/api/users/me', requireAuth, async (req, res) => {
 async function deleteAccountHandler(req, res) {
   const { reason, comment } = req.body || {}
   try {
-    // Cancel any active Stripe subscription BEFORE deleting or logging
-    // anything. If this fails, the deletion must not proceed — otherwise
-    // the customer keeps being billed with no account left to manage it.
-    if (stripe && req.user.stripe_subscription_id) {
+    // Cancel every billable Stripe subscription BEFORE deleting anything, and
+    // confirm Stripe reports it canceled. Any failure blocks the deletion —
+    // otherwise the customer keeps being billed with no account left.
+    if (stripe) {
+      let failed = null
       try {
-        await stripe.subscriptions.cancel(req.user.stripe_subscription_id)
-      } catch (e) {
-        console.error('🚨 CRITICAL: Stripe cancel failed during account deletion:', e.message)
-        if (resend) {
-          resend.emails.send({
-            from: 'PortalKit <hello@mail.getportalkit.com>',
-            reply_to: 'hello@getportalkit.com',
-            to: 'hello@getportalkit.com',
-            subject: `🚨 CRITICAL: Stripe cancel failed during account deletion — ${req.user.email}`,
-            html: emailTemplate({
-              title: 'Account deletion blocked — Stripe cancellation failed',
-              preheader: 'A customer tried to delete their account but Stripe subscription cancellation failed.',
-              body: `<h2 style="font-size:20px;color:#1A1208;margin:0 0 12px;">Deletion blocked</h2>
-                <p style="font-size:14px;color:#374151;margin:0 0 12px;">The account was <strong>NOT</strong> deleted. Resolve the Stripe issue manually, then ask the customer to retry.</p>
-                <table style="width:100%;border-collapse:collapse;font-size:14px;color:#374151;">
-                  <tr><td style="padding:6px 0;font-weight:600;">Email:</td><td>${escapeHtml(req.user.email)}</td></tr>
-                  <tr><td style="padding:6px 0;font-weight:600;">Business:</td><td>${escapeHtml(req.user.business_name) || '—'}</td></tr>
-                  <tr><td style="padding:6px 0;font-weight:600;">Plan:</td><td>${escapeHtml(req.user.plan) || '—'}</td></tr>
-                  <tr><td style="padding:6px 0;font-weight:600;">Stripe subscription ID:</td><td>${escapeHtml(req.user.stripe_subscription_id)}</td></tr>
-                  <tr><td style="padding:6px 0;font-weight:600;">Stripe error:</td><td>${escapeHtml(e.message)}</td></tr>
-                </table>`,
-              ctaText: null,
-              ctaUrl: null,
-              footerNote: 'PortalKit Internal Notification',
-            }),
-          }).catch(err => console.error('Admin alert email failed:', err))
+        for (const sub of await findBillableSubscriptions(req.user)) {
+          const canceled = await stripe.subscriptions.cancel(sub.id)
+          if (canceled.status !== 'canceled') { failed = `${sub.id} is ${canceled.status} after cancel`; break }
+          console.log(`💳 Subscription ${sub.id} canceled for account deletion of user ${req.user.id}`)
         }
-        return res.status(500).json({
-          error: 'We could not cancel your subscription. Your account has NOT been deleted. Please contact support so we can resolve this manually.'
+      } catch (e) {
+        failed = e.message
+      }
+      if (failed) {
+        await alertAdmin(`Stripe cancel failed during account deletion (user ${req.user.id})`, {
+          'User ID': req.user.id, Email: req.user.email, Plan: req.user.plan,
+          'Stripe subscription ID': req.user.stripe_subscription_id, 'Stripe customer ID': req.user.stripe_customer_id,
+          'Stripe error': failed,
+        }, 'The account was NOT deleted. Resolve the Stripe issue manually, then ask the customer to retry.')
+        return res.status(502).json({
+          error: 'We could not cancel your subscription. Your account has NOT been deleted and we have been notified. Please contact support.'
         })
       }
     }
@@ -4014,24 +4084,44 @@ app.get('/api/stripe/subscription', requireAuth, async (req, res) => {
 })
 
 app.post('/api/stripe/cancel-subscription', requireAuth, async (req, res) => {
+  if (!stripe) return res.status(503).json({ error: 'Payments not configured' })
+  let subs
   try {
-    if (!stripe) return res.status(503).json({ error: 'Payments not configured' })
-    const subId = req.user.stripe_subscription_id
-    if (!subId || subId === 'manual_activation') {
-      return res.status(400).json({ error: 'No active Stripe subscription found' })
-    }
-    // Keeps access through the period they've already paid for — the
-    // customer.subscription.deleted webhook flips plan to 'cancelled' once
-    // Stripe actually ends it at period end.
-    const sub = await stripe.subscriptions.update(subId, { cancel_at_period_end: true })
-    console.log(`💳 Subscription ${subId} set to cancel at period end for user ${req.userId}`)
-    // current_period_end lives on the subscription item on this API version — see /api/stripe/subscription.
-    const currentPeriodEnd = sub.items.data[0]?.current_period_end ?? sub.current_period_end ?? null
-    res.json({ success: true, cancel_at_period_end: sub.cancel_at_period_end, current_period_end: currentPeriodEnd })
+    subs = await findBillableSubscriptions(req.user)
   } catch (err) {
-    console.error('Cancel subscription error:', err.message)
-    res.status(500).json({ error: 'Failed to cancel subscription' })
+    await alertAdmin(`Stripe lookup failed during cancel (user ${req.userId})`, { 'User ID': req.userId, Email: req.user.email, 'Stripe error': err.message })
+    return res.status(502).json({ error: 'We could not reach our billing provider, so nothing was cancelled. We have been notified. Please try again shortly.' })
   }
+  if (!subs.length) return res.status(400).json({ error: 'No active Stripe subscription found' })
+  const done = []
+  for (const sub of subs) {
+    try {
+      // Active/trialing: keep the paid period, end it there. Past due/unpaid/incomplete:
+      // there is no paid period to keep, so cancel now to stop the dunning retries.
+      const keepPeriod = sub.status === 'active' || sub.status === 'trialing'
+      const updated = keepPeriod
+        ? (sub.cancel_at_period_end ? sub : await stripe.subscriptions.update(sub.id, { cancel_at_period_end: true }))
+        : await stripe.subscriptions.cancel(sub.id)
+      if (keepPeriod ? !updated.cancel_at_period_end : updated.status !== 'canceled') throw new Error(`Stripe did not confirm the cancel on ${sub.id}`)
+      done.push(updated)
+    } catch (err) {
+      await alertAdmin(`Stripe cancel failed (user ${req.userId})`, {
+        'User ID': req.userId, Email: req.user.email, 'Subscription': sub.id, 'Stripe error': err.message,
+        'Already cancelled in this request': done.map(d => d.id).join(', ') || 'none',
+      })
+      return res.status(502).json({ error: 'We could not cancel your subscription with our billing provider. Nothing shows as cancelled until it is. We have been notified and will fix this.' })
+    }
+  }
+  // Stripe confirmed every cancel. Only now record it, and re-point the user at the
+  // live subscription in case the stored id had drifted.
+  await pool.query(
+    'UPDATE users SET stripe_subscription_id=$1, stripe_customer_id=COALESCE(stripe_customer_id, $2), cancel_requested_at=NOW() WHERE id=$3',
+    [done[0].id, done[0].customer, req.userId]
+  )
+  console.log(`💳 Subscription(s) ${done.map(d => d.id).join(', ')} set to cancel at period end for user ${req.userId}`)
+  // current_period_end lives on the subscription item on this API version — see /api/stripe/subscription.
+  const currentPeriodEnd = done[0].items.data[0]?.current_period_end ?? done[0].current_period_end ?? null
+  res.json({ success: true, cancel_at_period_end: true, current_period_end: currentPeriodEnd })
 })
 
 // ── STRIPE CONNECT (Account Sessions approach — no OAuth client ID needed) ──
@@ -8380,7 +8470,7 @@ app.post('/api/admin/activate-account', async (req, res) => {
   if (!secureCompare(secret, process.env.ADMIN_SECRET)) return res.status(401).json({ error: 'Unauthorized' })
   const { email } = req.body
   const result = await pool.query(
-    `UPDATE users SET onboarding_completed=true, plan='active', stripe_subscription_id='manual_activation' WHERE email=$1 RETURNING id, email, plan`,
+    `UPDATE users SET onboarding_completed=true, plan='active', stripe_subscription_id=COALESCE(stripe_subscription_id, 'manual_activation') WHERE email=$1 RETURNING id, email, plan`,
     [email]
   )
   if (!result.rows[0]) return res.status(404).json({ error: 'User not found' })
@@ -8398,9 +8488,7 @@ app.post('/api/admin/reset-account', async (req, res) => {
       `UPDATE users SET
         plan = 'trial',
         trial_ends_at = NOW() + INTERVAL '14 days',
-        onboarding_completed = FALSE,
-        stripe_subscription_id = NULL,
-        stripe_customer_id = NULL
+        onboarding_completed = FALSE
       WHERE email = $1
       RETURNING id, email, plan, onboarding_completed, trial_ends_at`,
       [email]

@@ -438,8 +438,9 @@ export default function Settings() {
         data: { reason: deleteReason, comment: deleteComment },
       })
       signOut()
-    } catch {
-      setDeleteErr('Failed to delete account. Please try again.')
+    } catch (err: unknown) {
+      const msg = (err as { response?: { data?: { error?: string } } })?.response?.data?.error
+      setDeleteErr(msg || 'Failed to delete account. Please try again.')
       setDeleteLoading(false)
     }
   }
