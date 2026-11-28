@@ -3,7 +3,8 @@ import { Link, useNavigate } from 'react-router-dom'
 import { useUser } from "@clerk/react"
 import { usePortalAuth } from '../../context/AuthContext'
 import { useApi, type DashboardStats, type Client } from '../../lib/api'
-import { isCardlessTrial } from '../../lib/plan'
+import { isCardlessTrial, isTrialReadOnly } from '../../lib/plan'
+import { upgradeToAdd } from '../../components/TrialBanner'
 import UpgradeModal from '../../components/UpgradeModal'
 import FeedbackCard from '../../components/FeedbackCard'
 import OnboardingChecklist from '../../components/OnboardingChecklist'
@@ -274,7 +275,9 @@ export default function Dashboard() {
             <p style={{ fontSize: 13, color: 'var(--text-dim)', marginBottom: 20 }}>
               Create your first client portal in 60 seconds.
             </p>
-            <Link to="/dashboard/clients" className="btn btn-primary btn-sm">Add Your First Client</Link>
+            {isTrialReadOnly(user)
+              ? <button onClick={upgradeToAdd} className="btn btn-primary btn-sm">Upgrade to add</button>
+              : <Link to="/dashboard/clients" className="btn btn-primary btn-sm">Add Your First Client</Link>}
           </div>
         ) : (
           <div style={{ overflowX: 'auto' }}>

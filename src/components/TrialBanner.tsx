@@ -15,7 +15,7 @@ export const maybeNudge = (data: { upgrade_nudge?: boolean } | undefined) => {
 }
 
 // Read-only trial: open the picker explaining why, instead of letting a form fail.
-const upgradeToAdd = () => window.dispatchEvent(new CustomEvent('pk:upgrade-required', { detail: { code: 'trial_expired' } }))
+export const upgradeToAdd = () => window.dispatchEvent(new CustomEvent('pk:upgrade-required', { detail: { code: 'trial_expired' } }))
 
 // Primary "create" button. In a read-only (ended) trial it becomes "Upgrade to add"
 // and opens the picker, so nobody fills in a form that can't be saved.

@@ -1,6 +1,9 @@
 import { useEffect, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { useApi } from '../lib/api'
+import { usePortalAuth } from '../context/AuthContext'
+import { isTrialReadOnly } from '../lib/plan'
+import { upgradeToAdd } from './TrialBanner'
 
 interface ChecklistSteps {
   first_client: boolean
@@ -25,6 +28,8 @@ const STEP_DEFS: { key: keyof ChecklistSteps; label: string; to: string; actionL
 
 export default function OnboardingChecklist() {
   const { authFetch } = useApi()
+  // Read-only (ended) trial: "Add client" opens the Upgrade picker instead.
+  const readOnly = isTrialReadOnly(usePortalAuth().user)
   const [status, setStatus] = useState<ChecklistStatusResponse | null>(null)
   const [hidden, setHidden] = useState(false)
 
@@ -93,11 +98,15 @@ export default function OnboardingChecklist() {
                   {step.label}
                 </span>
               </div>
-              {!complete && (
+              {!complete && (readOnly && step.key === 'first_client' ? (
+                <button onClick={upgradeToAdd} style={{ fontSize: 12, fontWeight: 700, color: 'var(--green)', whiteSpace: 'nowrap', background: 'none', border: 'none', padding: 0, cursor: 'pointer' }}>
+                  Upgrade to add →
+                </button>
+              ) : (
                 <Link to={step.to} style={{ fontSize: 12, fontWeight: 700, color: 'var(--green)', whiteSpace: 'nowrap', textDecoration: 'none' }}>
                   {step.actionLabel} →
                 </Link>
-              )}
+              ))}
             </div>
           )
         })}
