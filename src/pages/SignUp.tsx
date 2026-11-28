@@ -37,6 +37,9 @@ export default function SignUpPage() {
           3. Enable "Require email address"
           This ensures users verify their email before accessing the dashboard.
         */}
+        <p style={{ textAlign: 'center', fontSize: 'var(--text-sm)', fontWeight: 600, color: 'var(--green)', marginBottom: 16 }}>
+          14 day free trial, no credit card required
+        </p>
         <SignUp
           routing="path"
           path="/signup"

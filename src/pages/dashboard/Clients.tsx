@@ -3,6 +3,7 @@ import { Link } from 'react-router-dom'
 import { useApi, usePolling, type Client, type CreateClientPayload } from '../../lib/api'
 import { usePortalAuth } from '../../context/AuthContext'
 import { ClientPortalContent } from '../ClientPortal'
+import { maybeNudge } from '../../components/TrialBanner'
 
 const STAGES = [
   { key: 'inquiry',      label: 'Inquiry',      color: '#6B7280' },
@@ -296,6 +297,7 @@ export default function Clients() {
         const isFirstClient = !loading && clients.length === 0
         const res = await authFetch('/api/clients', { method: 'post', data: payload })
         const created: Client = res.data
+        maybeNudge(res.data)
         setClients(prev => [created, ...prev])
         closeInfo()
 
@@ -349,6 +351,7 @@ export default function Clients() {
     try {
       const res = await authFetch(`/api/clients/${client.id}/send-portal-email`, { method: 'post' })
       showToast(`Email sent to ${res.data.email}`)
+      maybeNudge(res.data)
       setSendModal(null)
     } catch (err: unknown) {
       const ae = err as { response?: { data?: { error?: string } } }

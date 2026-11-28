@@ -1,6 +1,7 @@
 import { useEffect, useState, useRef } from 'react'
 import posthog from 'posthog-js'
 import { useApi, type Client, type Invoice } from '../../lib/api'
+import { maybeNudge } from '../../components/TrialBanner'
 
 function formatMoney(cents: number) {
   return new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' }).format(cents / 100)
@@ -117,6 +118,7 @@ export default function Invoices() {
       } else {
         const res = await authFetch('/api/invoices', { method: 'post', data: payload })
         setInvoices(prev => [res.data as Invoice, ...prev])
+        maybeNudge(res.data)
         posthog.capture('invoice_created', { amount: form.amount })
         closeDrawer()
         showToast('Invoice created.')

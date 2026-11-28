@@ -207,11 +207,11 @@ app.post('/api/stripe/webhook',
       switch (event.type) {
         case 'checkout.session.completed': {
           const session = event.data.object
-          const { userId } = session.metadata || {}
+          const { userId, billingCycle } = session.metadata || {}
           if (userId) {
             await pool.query(
-              'UPDATE users SET plan=$1, stripe_subscription_id=$2, plan_activated_at=COALESCE(plan_activated_at, NOW()) WHERE id=$3',
-              ['active', session.subscription, userId]
+              'UPDATE users SET plan=$1, stripe_subscription_id=$2, billing_cycle=COALESCE($4, billing_cycle), plan_activated_at=COALESCE(plan_activated_at, NOW()) WHERE id=$3',
+              ['active', session.subscription, userId, billingCycle || null]
             )
             console.log(`User ${userId} subscribed`)
           }
@@ -245,7 +245,7 @@ app.post('/api/stripe/webhook',
           ).catch(() => {})
 
           const userResult = await pool.query(
-            'SELECT id, email, full_name, booking_username FROM users WHERE stripe_customer_id=$1',
+            'SELECT id, email, full_name, booking_username, trial_ends_at FROM users WHERE stripe_customer_id=$1',
             [inv.customer]
           )
           const u = userResult.rows[0]
@@ -256,6 +256,10 @@ app.post('/api/stripe/webhook',
                 const firstName = u.full_name?.split(' ')[0] || 'there'
                 const frontendUrl = process.env.FRONTEND_URL || 'https://getportalkit.com'
                 const bookingUrl = u.booking_username ? `${frontendUrl}/book/${u.booking_username}` : `${frontendUrl}/dashboard/booking`
+                // $0 first invoice = early upgrade that kept its trial days (Checkout trial_end).
+                const firstCharge = !inv.amount_paid && u.trial_ends_at && new Date(u.trial_ends_at) > new Date()
+                  ? `<p style="color:#1B4332;font-weight:600;line-height:1.6;margin:0 0 16px;font-size:15px;">You won't be charged until ${escapeHtml(formatChargeDate(u.trial_ends_at))}.</p>`
+                  : ''
                 await resend.emails.send({
                   from: 'Chidera at PortalKit <hello@mail.getportalkit.com>',
                   reply_to: "hello@getportalkit.com",
@@ -265,7 +269,7 @@ app.post('/api/stripe/webhook',
                     title: "You're in — let's get your first portal live",
                     preheader: "3 things to do in your first 10 minutes with PortalKit.",
                     body: `<h2 style="font-size:22px;color:#1B4332;margin:0 0 8px;">Hey ${escapeHtml(firstName)}, welcome to PortalKit! 🎉</h2>
-<p style="color:#6B5E4A;line-height:1.7;margin:0 0 20px;font-size:15px;">I'm Chidera, founder of PortalKit. Here are the 3 things that'll make the biggest difference in your first session:</p>
+${firstCharge}<p style="color:#6B5E4A;line-height:1.7;margin:0 0 20px;font-size:15px;">I'm Chidera, founder of PortalKit. Here are the 3 things that'll make the biggest difference in your first session:</p>
 
 <div style="background:#F9F6F0;border-radius:10px;padding:20px;margin:0 0 20px;">
   <p style="margin:0 0 14px;font-size:14px;color:#2D2416;"><strong style="color:#1B4332;">Step 1 → Add your first client</strong><br>Go to Dashboard → Clients → New Client. Enter their name and email — that's it. PortalKit generates a private portal link instantly.</p>
@@ -686,6 +690,48 @@ function escapeHtml(str) {
     .replace(/'/g, '&#39;')
 }
 
+// One trial per mailbox: lowercase, drop +tags, ignore dots on Gmail.
+function normalizeEmail(email) {
+  const [local = '', domain = ''] = String(email || '').trim().toLowerCase().split('@')
+  const d = domain === 'googlemail.com' ? 'gmail.com' : domain
+  const l = local.split('+')[0]
+  return `${d === 'gmail.com' ? l.replace(/\./g, '') : l}@${d}`
+}
+
+// trials_used stores a hash, not the address, so the abuse guard survives
+// account deletion without keeping the email itself.
+function trialKey(email) {
+  return crypto.createHash('sha256').update(normalizeEmail(email)).digest('hex')
+}
+
+// Card-less trial = plan 'trial' with no Stripe subscription. Legacy Stripe
+// trials (card on file) have a subscription id and convert on their own.
+function formatChargeDate(d) {
+  return new Date(d).toLocaleDateString('en-US', { month: 'long', day: 'numeric', year: 'numeric', timeZone: 'UTC' })
+}
+
+// Signed per-user token for the marketing unsubscribe link (no login needed).
+function unsubscribeToken(userId) {
+  return crypto.createHmac('sha256', process.env.UNSUBSCRIBE_SECRET || process.env.CLERK_SECRET_KEY || '')
+    .update(`unsub:${userId}`).digest('hex')
+}
+
+function isCardlessTrial(user) {
+  return user?.plan === 'trial' && !user.stripe_subscription_id
+}
+
+const TRIAL_READ_ONLY_DAYS = 60
+
+// Soft upgrade nudge, shown once per account. True only on the first claim.
+async function claimUpgradeNudge(user) {
+  if (!isCardlessTrial(user)) return false
+  const r = await pool.query(
+    'UPDATE users SET upgrade_nudge_at=NOW() WHERE id=$1 AND upgrade_nudge_at IS NULL RETURNING id',
+    [user.id]
+  ).catch(() => ({ rowCount: 0 }))
+  return r.rowCount > 0
+}
+
 // Fire-and-forget: callers never await this, so a slow/failed notification
 // insert can't add latency or an error path to the request that triggered it.
 function createNotification(userId, type, title, link) {
@@ -988,6 +1034,22 @@ async function initDb() {
         );
       `).catch(() => {})
 
+      // Backfill every existing account so deleting + re-signing can't mint a
+      // fresh trial. Earliest created_at wins for collapsed (normalized) emails.
+      const trialRows = await pool.query('SELECT email, created_at FROM users WHERE email IS NOT NULL ORDER BY created_at').catch(() => ({ rows: [] }))
+      if (trialRows.rows.length) {
+        await pool.query(
+          `INSERT INTO trials_used (email, first_trial_at)
+           SELECT * FROM unnest($1::text[], $2::timestamptz[])
+           ON CONFLICT (email) DO NOTHING`,
+          [trialRows.rows.map(r => trialKey(r.email)), trialRows.rows.map(r => r.created_at)]
+        ).catch(e => console.error('trials_used backfill failed:', e.message))
+      }
+
+      await pool.query('ALTER TABLE users ADD COLUMN IF NOT EXISTS upgrade_nudge_at TIMESTAMPTZ').catch(() => {})
+      await pool.query('ALTER TABLE users ADD COLUMN IF NOT EXISTS marketing_opt_out BOOLEAN DEFAULT false').catch(() => {})
+      await pool.query('ALTER TABLE trials_used ADD COLUMN IF NOT EXISTS extended_at TIMESTAMPTZ').catch(() => {})
+
       await pool.query(`ALTER TABLE contracts ADD COLUMN IF NOT EXISTS signed_by_name TEXT;`).catch(() => {})
       await pool.query(`ALTER TABLE contracts ADD COLUMN IF NOT EXISTS signed_by_ip TEXT;`).catch(() => {})
       await pool.query(`ALTER TABLE contracts ADD COLUMN IF NOT EXISTS content_hash TEXT;`).catch(() => {})
@@ -1010,6 +1072,11 @@ async function initDb() {
       await pool.query(`
         ALTER TABLE reminders_sent ALTER COLUMN client_id DROP NOT NULL;
       `).catch(() => {})
+      // UNIQUE(client_id, reminder_type) never fires when client_id is NULL,
+      // so account-level reminders need their own key to be send-once.
+      await pool.query(
+        'CREATE UNIQUE INDEX IF NOT EXISTS uq_reminders_sent_account ON reminders_sent(reminder_type) WHERE client_id IS NULL'
+      ).catch(e => console.error('uq_reminders_sent_account failed:', e.message))
 
       await pool.query(`
         CREATE TABLE IF NOT EXISTS client_events (
@@ -1892,6 +1959,7 @@ async function sendTrialExpiryReminders() {
       SELECT u.* FROM users u
       WHERE u.plan = 'trial'
       AND DATE(u.trial_ends_at) = CURRENT_DATE + 3
+      AND u.stripe_subscription_id IS NOT NULL -- card on file; card-less trials get sendCardlessTrialEmails
       AND NOT EXISTS (
         SELECT 1 FROM reminders_sent rs
         WHERE rs.client_id IS NULL
@@ -1956,6 +2024,7 @@ async function sendTrialExpiryReminders() {
       SELECT u.* FROM users u
       WHERE u.plan = 'trial'
       AND DATE(u.trial_ends_at) = CURRENT_DATE + 1
+      AND u.stripe_subscription_id IS NOT NULL -- card on file; card-less trials get sendCardlessTrialEmails
       AND NOT EXISTS (
         SELECT 1 FROM reminders_sent rs
         WHERE rs.client_id IS NULL
@@ -2014,8 +2083,82 @@ async function sendTrialExpiryReminders() {
       console.log('📧 Trial 1-day warning sent')
     }
 
+    await sendCardlessTrialEmails()
   } catch (err) {
     console.error('Trial reminder error:', err.message)
+  }
+}
+
+// Card-less trial lifecycle. `at` = days relative to trial_ends_at (day 14).
+// Each is sent once, inside a 2-day window, so a missed run or an old account
+// never gets a backlog of stale emails.
+const CARDLESS_TRIAL_EMAILS = [
+  { key: 'nc_day7', at: -7, subject: 'One week into your PortalKit trial',
+    title: 'Halfway through your trial', cta: 'Upgrade when you\'re ready →',
+    text: 'You\'re one week into your 14-day free trial. If you haven\'t yet, add a client and send them their portal: that\'s when PortalKit clicks. Questions? Just reply.' },
+  { key: 'nc_day11', at: -3, subject: '3 days left on your PortalKit trial',
+    title: '3 days left', cta: 'Upgrade now →',
+    text: 'Your free trial ends in 3 days. Upgrade to keep your portals, contracts and invoices running without a break. No card was ever charged.' },
+  { key: 'nc_day13', at: -1, subject: 'Your PortalKit trial ends tomorrow',
+    title: 'Trial ends tomorrow', cta: 'Upgrade now →',
+    text: 'Your free trial ends tomorrow. After that your account becomes read-only. Nothing is deleted, and you can upgrade anytime.' },
+  { key: 'nc_day14', at: 0, subject: 'Your PortalKit trial has ended',
+    title: 'Your trial has ended', cta: 'Upgrade to unlock →',
+    text: 'Your 14-day free trial has ended. Your data is safe: for the next 60 days you can view and export everything. Upgrade anytime to pick up where you left off.' },
+  { key: 'nc_day21', at: 7, marketing: true, subject: 'Your client portals are still here',
+    title: 'Your portals are waiting', cta: 'Reactivate PortalKit →',
+    text: 'It\'s been a week since your trial ended. Everything you set up is still saved. Upgrade and it\'s all live again in a minute.' },
+  { key: 'nc_day45', at: 31, marketing: true, subject: 'Still saving your PortalKit data',
+    title: 'Your data is still saved', cta: 'Reactivate PortalKit →',
+    text: 'Your PortalKit account is still read-only, with your data saved. Export it anytime from Settings, or upgrade to bring your portals back.' },
+]
+
+async function sendCardlessTrialEmails() {
+  if (!resend) return
+  const frontendUrl = process.env.FRONTEND_URL || 'https://getportalkit.com'
+  for (const e of CARDLESS_TRIAL_EMAILS) {
+    const due = await pool.query(`
+      SELECT u.id, u.email, u.full_name FROM users u
+      WHERE u.plan = 'trial' AND u.stripe_subscription_id IS NULL AND u.trial_ends_at IS NOT NULL
+        AND NOT ($3::boolean AND COALESCE(u.marketing_opt_out, false))
+        AND NOW() >= u.trial_ends_at + make_interval(days => $1::int)
+        AND NOW() <  u.trial_ends_at + make_interval(days => $1::int + 2)
+        AND NOT EXISTS (SELECT 1 FROM reminders_sent rs WHERE rs.client_id IS NULL AND rs.reminder_type = $2 || '_' || u.id::text)
+    `, [e.at, e.key, !!e.marketing])
+    for (const u of due.rows) {
+      // Claim the flag BEFORE sending: a crash can skip one email, never double-send it.
+      const claim = await pool.query(
+        `INSERT INTO reminders_sent (client_id, reminder_type) VALUES (NULL, $1) ON CONFLICT DO NOTHING RETURNING id`,
+        [`${e.key}_${u.id}`]
+      )
+      if (!claim.rowCount) continue
+      const firstName = u.full_name?.split(' ')[0] || 'there'
+      // Win-back emails are marketing: signed one-click unsubscribe (RFC 8058).
+      const unsubUrl = `${frontendUrl}/api/unsubscribe?u=${u.id}&t=${unsubscribeToken(u.id)}`
+      try {
+        await resend.emails.send({
+          from: 'PortalKit <hello@mail.getportalkit.com>',
+          reply_to: 'hello@getportalkit.com',
+          to: u.email,
+          subject: e.subject,
+          ...(e.marketing && { headers: { 'List-Unsubscribe': `<${unsubUrl}>`, 'List-Unsubscribe-Post': 'List-Unsubscribe=One-Click' } }),
+          html: emailTemplate({
+            title: e.title,
+            preheader: e.text,
+            body: `<h2 style="font-size:22px;color:#1B4332;margin:0 0 12px;">Hi ${escapeHtml(firstName)},</h2>
+<p style="color:#6B5E4A;line-height:1.6;margin:0 0 16px;font-size:15px;">${escapeHtml(e.text)}</p>
+<p style="color:#6B5E4A;line-height:1.6;margin:0;font-size:14px;">$39/month or $348/year. Cancel anytime.</p>${e.marketing ? `
+<p style="color:#9C8E7A;font-size:12px;margin:24px 0 0;">Don't want these emails? <a href="${unsubUrl}" style="color:#9C8E7A;">Unsubscribe</a></p>` : ''}`,
+            ctaText: e.cta,
+            ctaUrl: `${frontendUrl}/dashboard?upgrade=1`,
+            footerNote: `PortalKit by Kilpian LLC · ${COLD_EMAIL_ADDRESS}`,
+          }),
+        })
+        console.log(`📧 Card-less trial email ${e.key} sent to user ${u.id}`)
+      } catch (err) {
+        console.error(`Card-less trial email ${e.key} failed for user ${u.id}:`, err.message)
+      }
+    }
   }
 }
 
@@ -2366,7 +2509,7 @@ async function sendFreeToolNurtureEmails() {
             <p>You downloaded our free templates a week ago. If you tried PortalKit already, ignore this.</p>
             <p>If not, here is the short version: one private link per client for contracts, invoices, questionnaires, and gallery delivery.</p>
             <p>It is not complicated to set up, and you can send your first client portal the same day.</p>
-            <p>14-day free trial. Your card is saved but not charged for 14 days. If you cancel before day 15 you pay nothing.</p>
+            <p>14 day free trial, no credit card required.</p>
             <p>That is genuinely the whole pitch.</p>
           `,
           ctaText: 'Start Free Trial →',
@@ -3072,26 +3215,15 @@ async function requireAuth(req, res, next) {
       console.log('By email:', byEmail.rows.length, 'records found')
 
       if (byEmail.rows.length > 0) {
-        console.log('Re-signup detected - resetting account')
-        // Note: stripe_connect_id/stripe_connect_enabled are deliberately NOT
-        // reset here. That's the photographer's Stripe Connect payout
-        // destination (how they get paid by their clients) — it has no
-        // relationship to their PortalKit login/subscription being reset,
-        // and wiping it forced a brand-new Stripe Express account to be
-        // created on every re-signup instead of reusing the existing one.
+        console.log('Re-signup detected - relinking account')
+        // Relink the new Clerk identity only. Plan, trial_ends_at and Stripe
+        // ids are kept, so re-signing up never resets a trial (one trial per
+        // email) and never orphans a paying subscription.
         const updated = await pool.query(
-          `UPDATE users SET
-            clerk_id = $1,
-            plan = 'trial',
-            trial_ends_at = NOW() + INTERVAL '14 days',
-            onboarding_completed = FALSE,
-            stripe_subscription_id = NULL,
-            stripe_customer_id = NULL
-          WHERE email = $2
-          RETURNING *`,
+          'UPDATE users SET clerk_id = $1 WHERE email = $2 RETURNING *',
           [clerkId, email]
         )
-        console.log('Account reset:', updated.rows[0]?.plan, 'onboarding:', updated.rows[0]?.onboarding_completed)
+        console.log('Account relinked:', updated.rows[0]?.plan, 'onboarding:', updated.rows[0]?.onboarding_completed)
         req.user = updated.rows[0]
       } else {
         console.log('Creating new user')
@@ -3102,11 +3234,21 @@ async function requireAuth(req, res, next) {
           bookingUsername = base.slice(0, 24) + Math.floor(Math.random() * 9000 + 1000)
         }
         const referralCode = 'PK' + Math.random().toString(36).substring(2, 8).toUpperCase()
+        // One trial per normalized email: a mailbox seen before (even on a
+        // deleted account) gets its ORIGINAL trial window, not a new one.
+        const trial = email
+          ? await pool.query(
+              `INSERT INTO trials_used (email) VALUES ($1)
+               ON CONFLICT (email) DO UPDATE SET email = EXCLUDED.email
+               RETURNING first_trial_at + INTERVAL '14 days' AS trial_ends_at`,
+              [trialKey(email)]
+            )
+          : await pool.query(`SELECT NOW() + INTERVAL '14 days' AS trial_ends_at`)
         const newUser = await pool.query(
           `INSERT INTO users (clerk_id, email, full_name, plan, trial_ends_at, onboarding_completed, booking_username, referral_code)
-           VALUES ($1, $2, $3, 'trial', NOW() + INTERVAL '14 days', FALSE, $4, $5)
+           VALUES ($1, $2, $3, 'trial', $6, FALSE, $4, $5)
            RETURNING *`,
-          [clerkId, email, fullName, bookingUsername, referralCode]
+          [clerkId, email, fullName, bookingUsername, referralCode, trial.rows[0].trial_ends_at]
         )
         console.log('New user created:', newUser.rows[0].id)
         req.user = newUser.rows[0]
@@ -3150,7 +3292,7 @@ async function requireAuth(req, res, next) {
       })
     }
 
-    const allowedAfterExpiry = ['/api/auth/me', '/api/users/me', '/api/stripe/create-checkout', '/api/stripe/create-portal', '/api/stripe/create-setup-intent', '/api/stripe/confirm-setup', '/api/health', '/api/admin/']
+    const allowedAfterExpiry = ['/api/auth/me', '/api/users/me', '/api/stripe/create-checkout', '/api/stripe/create-portal', '/api/stripe/create-setup-intent', '/api/stripe/confirm-setup', '/api/export/data', '/api/health', '/api/admin/']
     const isExempt = allowedAfterExpiry.some(p => req.path.startsWith(p))
 
     // Collection reads that return REDACTED placeholder data to expired-trial users.
@@ -3158,10 +3300,14 @@ async function requireAuth(req, res, next) {
     const blurReadRoutes = ['/api/clients', '/api/contracts', '/api/invoices', '/api/messages', '/api/files', '/api/dashboard/stats']
 
     if (req.user.plan === 'trial' && req.user.trial_ends_at && new Date() > new Date(req.user.trial_ends_at)) {
-      req.trialExpired = true
-      // Reads pass through so handlers can return redacted data; writes & everything else are blocked.
-      const blurRead = req.method === 'GET' && blurReadRoutes.includes(req.path)
-      if (!isExempt && !blurRead) {
+      // First 60 days after expiry: real data, read-only (any GET) + export.
+      // After that: the redacted teaser below. Nothing is ever deleted here.
+      const readOnly = Date.now() < new Date(req.user.trial_ends_at).getTime() + TRIAL_READ_ONLY_DAYS * 864e5
+      if (readOnly) req.trialReadOnly = true
+      else req.trialExpired = true
+      // Reads pass through so handlers can return real (read-only window) or redacted data; writes & everything else are blocked.
+      const allowedRead = req.method === 'GET' && (readOnly || blurReadRoutes.includes(req.path))
+      if (!isExempt && !allowedRead) {
         return res.status(402).json({
           error: 'Trial expired',
           message: 'Your 14-day trial has ended. Please upgrade to continue.',
@@ -3230,6 +3376,18 @@ app.put('/api/users/me', requireAuth, async (req, res) => {
   const logoProvided = 'logo_url' in req.body
   const onboardingProvided = 'onboarding_completed' in req.body
   try {
+    const u = req.user
+    if (onboarding_completed === true && !u.onboarding_completed && isCardlessTrial(u) && u.email
+        && u.trial_ends_at && new Date(u.trial_ends_at) < new Date()) {
+      const claim = await pool.query(
+        'UPDATE trials_used SET extended_at=NOW() WHERE email=$1 AND extended_at IS NULL RETURNING email', [trialKey(u.email)])
+      if (claim.rowCount) {
+        await pool.query("UPDATE users SET trial_ends_at=NOW() + INTERVAL '14 days' WHERE id=$1", [u.id])
+        // New trial window: let the lifecycle emails run again against the new date.
+        await pool.query('DELETE FROM reminders_sent WHERE client_id IS NULL AND reminder_type = ANY($1)',
+          [CARDLESS_TRIAL_EMAILS.map(e => `${e.key}_${u.id}`)])
+      }
+    }
     const result = await pool.query(
       `UPDATE users SET
          full_name=COALESCE($1, full_name),
@@ -3703,10 +3861,32 @@ app.get('/api/referrals', requireAuth, async (req, res) => {
 // Temporary diagnostic — inspect raw DB row + schema. Remove after onboarding stabilizes.
 // ── STRIPE ────────────────────────────────────────────────────
 
+async function unsubscribeHandler(req, res) {
+  const id = parseInt(req.query.u, 10)
+  const t = String(req.query.t || '')
+  const expected = Number.isInteger(id) ? unsubscribeToken(id) : ''
+  const ok = expected && Buffer.byteLength(t) === expected.length && crypto.timingSafeEqual(Buffer.from(t), Buffer.from(expected))
+  if (ok) await pool.query('UPDATE users SET marketing_opt_out=true WHERE id=$1', [id]).catch(e => console.error('Unsubscribe failed:', e.message))
+  res.status(ok ? 200 : 400).type('html').send(`<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>PortalKit</title></head>
+<body style="font-family:Helvetica,Arial,sans-serif;background:#FDFAF5;color:#1A1208;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:16px;">
+<main style="max-width:420px;text-align:center;"><h1 style="color:#1B4332;font-size:22px;">${ok ? 'You\'re unsubscribed' : 'Link not valid'}</h1>
+<p style="color:#6B5E4A;line-height:1.6;">${ok ? 'You won\'t get PortalKit marketing emails anymore. Account and billing emails still arrive.' : 'This unsubscribe link is invalid. Reply to any PortalKit email and we\'ll remove you.'}</p></main></body></html>`)
+}
+app.get('/api/unsubscribe', unsubscribeHandler)
+app.post('/api/unsubscribe', unsubscribeHandler)
+
 app.post('/api/stripe/create-checkout', requireAuth, async (req, res) => {
   try {
     if (!stripe) return res.status(503).json({ error: 'Payments not configured' })
-    const priceId = process.env.STRIPE_PRICE_PORTALKIT
+    // A second Checkout on top of a live subscription would double-bill.
+    const subId = req.user.stripe_subscription_id
+    if (subId && subId !== 'manual_activation' && ['active', 'trial', 'grace'].includes(req.user.plan)) {
+      return res.status(409).json({ error: 'You already have a subscription. Manage billing in Settings.' })
+    }
+    const billingCycle = req.body?.billingCycle === 'annual' ? 'annual' : 'monthly'
+    const priceId = billingCycle === 'annual'
+      ? process.env.STRIPE_PRICE_PORTALKIT_ANNUAL
+      : process.env.STRIPE_PRICE_PORTALKIT
     if (!priceId) return res.status(500).json({ error: 'Price not configured' })
 
     const userResult = await pool.query('SELECT email, stripe_customer_id FROM users WHERE id=$1', [req.userId])
@@ -3724,14 +3904,33 @@ app.post('/api/stripe/create-checkout', requireAuth, async (req, res) => {
     }
 
     const frontendUrl = process.env.FRONTEND_URL || 'http://localhost:5173'
+    // Early upgrade from a card-less trial keeps the remaining days: billing starts
+    // at trial_ends_at. Stripe Checkout requires trial_end >= 48h out, so with less
+    // left than that we charge today.
+    const trialEndMs = isCardlessTrial(req.user) && req.user.trial_ends_at ? new Date(req.user.trial_ends_at).getTime() : 0
+    const keepTrial = trialEndMs > Date.now() + 49 * 3600e3
+    const chargeDate = keepTrial ? formatChargeDate(trialEndMs) : null
+    const amount = billingCycle === 'annual' ? '$348' : '$39'
+    const period = billingCycle === 'annual' ? 'year' : 'month'
+    // The customer carries the account email, so Checkout shows it prefilled.
+    const terms = keepTrial
+      ? `You won't be charged until ${chargeDate}. Then ${amount} every ${period} until you cancel.`
+      : `${amount} today, then ${amount} every ${period} until you cancel.`
     const session = await stripe.checkout.sessions.create({
       customer: customerId,
       payment_method_types: ['card'],
       line_items: [{ price: priceId, quantity: 1 }],
       mode: 'subscription',
+      subscription_data: {
+        metadata: { user_id: String(req.userId), billing_cycle: billingCycle },
+        ...(keepTrial && { trial_end: Math.floor(trialEndMs / 1000) }),
+      },
+      custom_text: {
+        submit: { message: `${terms} Renews automatically. Cancel anytime in Settings. By subscribing you agree to the [Terms of Service](https://getportalkit.com/terms).` },
+      },
       success_url: `${frontendUrl}/dashboard/settings?upgraded=true`,
       cancel_url: `${frontendUrl}/dashboard/settings?cancelled=true`,
-      metadata: { userId: String(req.userId) },
+      metadata: { userId: String(req.userId), billingCycle },
     })
 
     res.json({ url: session.url })
@@ -3986,7 +4185,6 @@ app.post('/api/stripe/confirm-setup', requireAuth, async (req, res) => {
     })
 
     // immediate === activate-now flow (expired trial / upgrade modal): bill now, plan='active'.
-    // Otherwise === onboarding flow: start the 14-day trial, plan='trial'.
     if (immediate) {
       const existingSub = req.user.stripe_subscription_id
       const hasRealSubscription = existingSub && existingSub !== 'manual_activation'
@@ -4012,20 +4210,8 @@ app.post('/api/stripe/confirm-setup', requireAuth, async (req, res) => {
       return res.json({ success: true, subscription: subscription.id })
     }
 
-    const subscription = await stripe.subscriptions.create({
-      customer: customerId,
-      items: [{ price: priceId }],
-      trial_period_days: 14,
-      metadata: { user_id: String(req.user.id), billing_cycle: billingCycle },
-    })
-
-    await pool.query(
-      'UPDATE users SET stripe_subscription_id=$1, plan=$2, billing_cycle=$3 WHERE id=$4',
-      [subscription.id, 'trial', billingCycle, req.user.id]
-    )
-
-    console.log(`💳 Subscription created for user ${req.user.id}: ${subscription.id} (${billingCycle})`)
-    res.json({ success: true, subscription: subscription.id })
+    // The card-on-file Stripe trial at signup is gone; trials are card-less now.
+    res.status(400).json({ error: 'Trials no longer require a card. Use Upgrade to subscribe.' })
   } catch (err) {
     console.error('💳 Confirm setup error:', err)
     res.status(500).json({ error: err.message })
@@ -4106,54 +4292,6 @@ app.post('/api/stripe/switch-to-monthly', requireAuth, async (req, res) => {
   } catch (err) {
     console.error('💳 Switch to monthly error:', err)
     res.status(500).json({ error: err.message })
-  }
-})
-
-app.post('/api/stripe/create-checkout-with-trial', requireAuth, async (req, res) => {
-  try {
-    console.log('💳 Creating Stripe checkout for user:', req.user.id)
-    if (!stripe) return res.status(503).json({ error: 'Payments not configured' })
-    const priceId = process.env.STRIPE_PRICE_PORTALKIT
-    if (!priceId) return res.status(500).json({ error: 'Price not configured' })
-
-    const userResult = await pool.query('SELECT email, stripe_customer_id FROM users WHERE id=$1', [req.userId])
-    const user = userResult.rows[0]
-    if (!user) return res.status(404).json({ error: 'User not found' })
-
-    let customerId = user.stripe_customer_id
-    if (!customerId) {
-      const customer = await stripe.customers.create({
-        email: user.email,
-        metadata: { userId: String(req.userId) },
-      })
-      customerId = customer.id
-      await pool.query('UPDATE users SET stripe_customer_id=$1 WHERE id=$2', [customerId, req.userId])
-    }
-
-    const frontendUrl = process.env.FRONTEND_URL || 'https://getportalkit.com'
-    const session = await stripe.checkout.sessions.create({
-      customer: customerId,
-      customer_email: customerId ? undefined : user.email,
-      payment_method_types: ['card'],
-      mode: 'subscription',
-      line_items: [{ price: priceId, quantity: 1 }],
-      subscription_data: {
-        trial_period_days: 14,
-        metadata: { user_id: String(req.user.id), clerk_id: req.user.clerk_id || '' },
-      },
-      phone_number_collection: { enabled: false },
-      custom_text: {
-        submit: { message: 'You won\'t be charged for 14 days. Cancel anytime before your trial ends.' },
-      },
-      success_url: `${frontendUrl}/dashboard?payment=success`,
-      cancel_url: `${frontendUrl}/dashboard/setup`,
-      metadata: { user_id: String(req.user.id) },
-    })
-
-    res.json({ url: session.url })
-  } catch (err) {
-    console.error('💳 Stripe checkout error:', err)
-    res.status(500).json({ error: 'Failed to create checkout session' })
   }
 })
 
@@ -4335,10 +4473,12 @@ app.post('/api/clients', requireAuth, async (req, res) => {
     )
     const client = result.rows[0]
 
+    let portalSent = false
     if (email && resend) {
       const wsRes = await pool.query('SELECT * FROM workflow_settings WHERE user_id=$1', [req.userId])
       const ws = wsRes.rows[0]
       if (ws?.send_welcome_on_client_create) {
+        portalSent = true
         const biz = req.user.business_name || req.user.full_name || 'Your photographer'
         const portalLink = `${process.env.FRONTEND_URL || 'https://getportalkit.com'}/portal/${client.portal_token}`
         resend.emails.send({
@@ -4358,7 +4498,7 @@ app.post('/api/clients', requireAuth, async (req, res) => {
       }
     }
 
-    res.status(201).json(client)
+    res.status(201).json({ ...client, upgrade_nudge: portalSent && await claimUpgradeNudge(req.user) })
   } catch (err) {
     console.error('Create client error:', err)
     res.status(500).json({ error: 'Server error' })
@@ -4431,7 +4571,7 @@ app.post('/api/clients/:id/send-portal-email', requireAuth, async (req, res) => 
         }),
       })
       console.log(`Portal email sent for client ${client.id}`)
-      res.json({ success: true, email: client.email })
+      res.json({ success: true, email: client.email, upgrade_nudge: await claimUpgradeNudge(req.user) })
     } catch (sendErr) {
       console.error('Send portal email failed:', sendErr)
       res.status(502).json({ error: 'Failed to send email. Please try again.' })
@@ -5057,7 +5197,7 @@ app.post('/api/invoices', requireAuth, async (req, res) => {
        VALUES ($1,$2,$3,$4,$5,$6) RETURNING *`,
       [req.userId, client_id || null, invoice_number || null, amount_cents, due_date || null, sanitize(notes) || null]
     )
-    res.status(201).json(result.rows[0])
+    res.status(201).json({ ...result.rows[0], upgrade_nudge: await claimUpgradeNudge(req.user) })
   } catch (err) {
     console.error('Create invoice error:', err)
     res.status(500).json({ error: 'Server error' })
@@ -7212,7 +7352,7 @@ async function generateAndSendAllTemplates(email, fromTool) {
               <h3 style="color:white;margin:0 0 8px;font-size:17px;">Use these inside a professional client portal</h3>
               <p style="color:rgba(255,255,255,0.8);font-size:13px;margin:0 0 16px;line-height:1.6;">PortalKit lets your clients fill out shot lists and questionnaires directly in their private portal. You get notified instantly.</p>
               <a href="https://getportalkit.com/signup" style="display:inline-block;background:#C9A84C;color:#1B4332;padding:12px 28px;border-radius:8px;text-decoration:none;font-weight:700;font-size:14px;">Start Free Trial →</a>
-              <p style="color:rgba(255,255,255,0.6);font-size:11px;margin:10px 0 0;">14-day free trial · $0 today · Cancel anytime</p>
+              <p style="color:rgba(255,255,255,0.6);font-size:11px;margin:10px 0 0;">14 day free trial, no credit card required</p>
             </div>
           </div>
           <div style="padding:16px 24px;text-align:center;border-top:1px solid #E5E7EB;">

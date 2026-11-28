@@ -1,9 +1,10 @@
 import { useEffect, useState } from 'react'
-import { Link, useNavigate, useSearchParams } from 'react-router-dom'
+import { Link, useNavigate } from 'react-router-dom'
 import { useUser } from "@clerk/react"
 import { usePortalAuth } from '../../context/AuthContext'
 import { useApi, type DashboardStats, type Client } from '../../lib/api'
-import { trialDaysLeft } from '../../lib/plan'
+import { isCardlessTrial } from '../../lib/plan'
+import { openCheckout } from '../../components/TrialBanner'
 import UpgradeModal from '../../components/UpgradeModal'
 import FeedbackCard from '../../components/FeedbackCard'
 import OnboardingChecklist from '../../components/OnboardingChecklist'
@@ -65,25 +66,13 @@ export default function Dashboard() {
   const [clients, setClients] = useState<Client[]>([])
   const [loading, setLoading] = useState(true)
 
-  const [searchParams, setSearchParams] = useSearchParams()
-  const paymentStatus = searchParams.get('payment')
   const [showUpgradeModal, setShowUpgradeModal] = useState(false)
 
   const isAdmin = user?.email?.toLowerCase() === import.meta.env.VITE_ADMIN_EMAIL?.toLowerCase()
   const [showFeedbackPreview, setShowFeedbackPreview] = useState(false)
   const [feedbackPreviewKey, setFeedbackPreviewKey] = useState(0)
 
-  const days = trialDaysLeft(user)
-
   const firstName = clerkUser?.firstName || clerkUser?.fullName?.split(' ')[0] || ''
-
-  useEffect(() => {
-    if (paymentStatus) {
-      const t = setTimeout(() => setSearchParams({}, { replace: true }), 10000)
-      return () => clearTimeout(t)
-    }
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [paymentStatus])
 
   const fetchStats = () =>
     Promise.all([
@@ -111,11 +100,13 @@ export default function Dashboard() {
   // Only listen for 402 events after onboarding is done.
   useEffect(() => {
     const handler = () => {
-      if (user?.onboarding_completed) setShowUpgradeModal(true)
+      if (!user?.onboarding_completed) return
+      if (isCardlessTrial(user)) openCheckout()
+      else setShowUpgradeModal(true)
     }
     window.addEventListener('pk:upgrade-required', handler)
     return () => window.removeEventListener('pk:upgrade-required', handler)
-  }, [user?.onboarding_completed])
+  }, [user])
 
   // Explicit check order — log every render so we can trace what's happening
   const trialExpired = user?.plan === 'trial' &&
@@ -150,11 +141,10 @@ export default function Dashboard() {
 
   const openUpgrade = () => setShowUpgradeModal(true)
 
-  // Trial that has run out → soft teaser (blurred data + bottom bar), data stays loaded.
-  const isTrialTeaser = user?.plan === 'trial' && days === 0
+  // Trial expired past the 60-day read-only window → server sends redacted rows.
+  const isTrialTeaser = !!stats?._expired
   // Non-paying / cancelled / grace → hard overlay, no data behind it.
   const isHardBlocked = user?.plan === 'expired' || user?.plan === 'cancelled' || user?.plan === 'grace' || user?.plan === 'free'
-  const showRedBanner = user?.plan === 'trial' && days > 0 && days <= 3
 
   const blockedHeading = user?.plan === 'cancelled'
     ? 'Your subscription has been cancelled'
@@ -188,43 +178,6 @@ export default function Dashboard() {
             <p style={{ fontSize: 14, color: 'var(--text-dim)', lineHeight: 1.6, marginBottom: 28 }}>{blockedBody}</p>
             <button onClick={openUpgrade} className="btn btn-primary" style={{ fontSize: 15, padding: '13px 28px' }}>
               {user?.plan === 'grace' ? 'Update Payment Method →' : 'Upgrade — $39/mo'}
-            </button>
-          </div>
-        </div>
-      )}
-
-      {isTrialTeaser && (
-        <div style={{ position: 'fixed', bottom: 0, left: 0, right: 0, background: '#1B4332', color: 'white', padding: '12px 24px', display: 'flex', alignItems: 'center', justifyContent: 'space-between', zIndex: 9998, gap: 16 }}>
-          <p style={{ margin: 0, fontSize: 14, fontWeight: 600 }}>⏰ Your trial has ended — your data is safe and waiting for you</p>
-          <button onClick={openUpgrade} style={{ background: '#C9A84C', color: '#1B4332', border: 'none', padding: '8px 20px', borderRadius: 6, fontWeight: 700, cursor: 'pointer', whiteSpace: 'nowrap' }}>Upgrade — $39/mo →</button>
-        </div>
-      )}
-
-      {showRedBanner && (
-        <div style={{ background: '#FCEBEB', borderBottom: '1px solid #FCA5A5', padding: '12px 24px', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 16, flexWrap: 'wrap' }}>
-          <p style={{ fontSize: 14, color: '#A32D2D', fontWeight: 600 }}>⚠️ Your trial expires in {days} day{days === 1 ? '' : 's'}. Add payment now to avoid losing access.</p>
-          <button onClick={openUpgrade} style={{ fontSize: 13, fontWeight: 700, padding: '6px 14px', borderRadius: 6, border: '1px solid #FCA5A5', background: 'transparent', color: '#A32D2D', cursor: 'pointer', whiteSpace: 'nowrap' }}>
-            Add Card Now →
-          </button>
-        </div>
-      )}
-
-      {paymentStatus === 'success' && (
-        <div style={{ position: 'fixed', inset: 0, zIndex: 600, background: 'rgba(0,0,0,0.6)', display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 24 }}>
-          <div className="card" style={{ padding: '48px 40px', textAlign: 'center', maxWidth: 440 }}>
-            <div style={{ fontSize: 56, marginBottom: 16 }}>🎉</div>
-            <h2 style={{ fontFamily: 'var(--font-display)', fontSize: 26, fontWeight: 800, color: 'var(--green)', marginBottom: 10 }}>You're all set!</h2>
-            <p style={{ fontSize: 15, color: 'var(--text-dim)', lineHeight: 1.6, marginBottom: 8 }}>
-              Your 14-day free trial has started.
-            </p>
-            <p style={{ fontSize: 14, color: 'var(--text-dim)', lineHeight: 1.6, marginBottom: 28 }}>
-              You won't be charged until{' '}
-              <strong style={{ color: 'var(--text-primary)' }}>
-                {new Date(Date.now() + 14 * 24 * 60 * 60 * 1000).toLocaleDateString('en-US', { month: 'long', day: 'numeric', year: 'numeric' })}
-              </strong>. Cancel anytime before then.
-            </p>
-            <button onClick={() => setSearchParams({}, { replace: true })} className="btn btn-primary" style={{ width: '100%', fontSize: 15, padding: '13px 28px' }}>
-              Go to Dashboard →
             </button>
           </div>
         </div>

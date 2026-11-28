@@ -1,6 +1,12 @@
 interface PlanUser {
   plan?: string
   trial_ends_at?: string
+  stripe_subscription_id?: string | null
+}
+
+// Trial with no card on file (legacy Stripe trials have a subscription id).
+export function isCardlessTrial(user: PlanUser | null): boolean {
+  return user?.plan === 'trial' && !user.stripe_subscription_id
 }
 
 export function isTrialActive(user: PlanUser | null): boolean {

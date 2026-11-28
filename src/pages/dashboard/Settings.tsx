@@ -5,7 +5,8 @@ import { loadConnectAndInitialize } from '@stripe/connect-js'
 import type { StripeConnectInstance } from '@stripe/connect-js'
 import { usePortalAuth } from '../../context/AuthContext'
 import { useApi } from '../../lib/api'
-import { trialDaysLeft, isSubscribed } from '../../lib/plan'
+import { trialDaysLeft, isSubscribed, isCardlessTrial } from '../../lib/plan'
+import { openCheckout } from '../../components/TrialBanner'
 import UpgradeModal from '../../components/UpgradeModal'
 import ConfirmModal from '../../components/ConfirmModal'
 import ImportClientsModal from '../../components/ImportClientsModal'
@@ -280,7 +281,7 @@ export default function Settings() {
     }
   }
 
-  const handleUpgrade = () => setShowUpgradeModal(true)
+  const handleUpgrade = () => isCardlessTrial(user ?? null) ? openCheckout() : setShowUpgradeModal(true)
 
   const handleSwitchToAnnual = async () => {
     setSwitchingAnnual(true)

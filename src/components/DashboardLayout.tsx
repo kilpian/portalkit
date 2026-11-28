@@ -6,6 +6,7 @@ import { useApi } from '../lib/api'
 import { trialDaysLeft } from '../lib/plan'
 import Onboarding from '../pages/dashboard/Onboarding'
 import NotificationBell from './NotificationBell'
+import TrialBanner from './TrialBanner'
 
 const ICON_DASHBOARD = (
   <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
@@ -570,6 +571,8 @@ export default function DashboardLayout() {
           </span>
           <div style={{ width: 30 }} />
         </div>
+
+        <TrialBanner />
 
         {/* Page content */}
         <main key={location.pathname} style={{ flex: 1, overflowY: 'auto', overflowX: 'hidden' }}>
