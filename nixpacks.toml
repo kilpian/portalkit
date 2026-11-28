@@ -1,8 +1,7 @@
 [phases.setup]
-nixPkgs = ['nodejs_24', 'dejavu_fonts', 'fontconfig', 'cairo', 'pango', 'pkg-config', 'chromium']
+nixPkgs = ['nodejs_24', 'dejavu_fonts', 'fontconfig', 'pkg-config']
 
 [phases.build]
 cmds = [
-  'fc-cache -fv',
   'npm install --production=false',
 ]
