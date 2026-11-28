@@ -21,6 +21,7 @@ import dns from 'dns'
 import net from 'net'
 import sanitizeHtml from 'sanitize-html'
 import { payLinkChargeAmount, invoicePaidInFull } from './pricing.js'
+import { findSchema, validateBody, EXEMPT, MULTIPART } from './schemas.js'
 import { S3Client, PutObjectCommand, DeleteObjectCommand } from '@aws-sdk/client-s3'
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner'
 import { GetObjectCommand } from '@aws-sdk/client-s3'
@@ -623,6 +624,29 @@ app.post('/api/webhooks/clerk',
 app.use(compression())
 app.use(express.json({ limit: '10mb' }))
 app.use(express.urlencoded({ extended: true, limit: '10mb' }))
+
+// Schema validation for every POST/PUT/PATCH body (server/schemas.js): types,
+// lengths, formats, enums, ranges, and no unknown fields. Multipart routes are
+// checked after multer (validateMultipart). Unmatched paths fall through to 404.
+function rejectInvalid(res, key, issues) {
+  console.warn(`Rejected body for ${key}:`, issues.map(i => `${i.field} (${i.problem})`).join('; '))
+  return res.status(400).json({ error: 'Invalid request', details: issues })
+}
+app.use((req, res, next) => {
+  if (!['POST', 'PUT', 'PATCH'].includes(req.method)) return next()
+  const match = findSchema(req.method, req.path)
+  if (!match || EXEMPT.has(match.key) || MULTIPART.has(match.key)) return next()
+  const result = validateBody(match.key, req.body)
+  if (!result.ok) return rejectInvalid(res, match.key, result.issues)
+  req.body = result.data
+  next()
+})
+const validateMultipart = key => (req, res, next) => {
+  const result = validateBody(key, req.body)
+  if (!result.ok) return rejectInvalid(res, key, result.issues)
+  req.body = result.data
+  next()
+}
 
 app.use((req, res, next) => {
   res.setTimeout(30000, () => {
@@ -4987,7 +5011,7 @@ Return ONLY valid JSON in this exact shape, with one entry per header, using the
   return { mapping, unmatched }
 }
 
-app.post('/api/import/analyze', requireAuth, importUpload.single('file'), async (req, res) => {
+app.post('/api/import/analyze', requireAuth, importUpload.single('file'), validateMultipart('POST /api/import/analyze'), async (req, res) => {
   if (!req.file) return res.status(400).json({ error: 'No file provided' })
   if (!looksLikeImportableFile(req.file.buffer)) {
     return res.status(400).json({ error: 'This doesn\'t look like a valid CSV or Excel file.' })
@@ -5030,7 +5054,7 @@ app.post('/api/import/analyze', requireAuth, importUpload.single('file'), async 
   res.json({ headers, sampleRows, mapping, unmatchedColumns, totalRows: dataRows.length })
 })
 
-app.post('/api/import/confirm', requireAuth, importUpload.single('file'), async (req, res) => {
+app.post('/api/import/confirm', requireAuth, importUpload.single('file'), validateMultipart('POST /api/import/confirm'), async (req, res) => {
   if (!req.file) return res.status(400).json({ error: 'No file provided' })
   if (!looksLikeImportableFile(req.file.buffer)) {
     return res.status(400).json({ error: 'This doesn\'t look like a valid CSV or Excel file.' })
@@ -5678,7 +5702,7 @@ async function generateDownloadUrl(storageKey) {
   return url
 }
 
-app.post('/api/files/upload', requireAuth, upload.single('file'), async (req, res) => {
+app.post('/api/files/upload', requireAuth, upload.single('file'), validateMultipart('POST /api/files/upload'), async (req, res) => {
   try {
     if (!req.file) return res.status(400).json({ error: 'No file provided' })
     let client_id = req.body.client_id ? parseInt(req.body.client_id) : null

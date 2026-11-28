@@ -1,9 +1,11 @@
 import { useState, useEffect } from 'react'
-import { useApi } from '../../lib/api'
+import { useApi, pick } from '../../lib/api'
 import type { SessionType, AvailabilitySlot, Booking } from '../../lib/api'
 import { usePortalAuth } from '../../context/AuthContext'
 
 const DAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday']
+const SESSION_TYPE_FIELDS = ['name', 'description', 'duration_minutes', 'price_cents', 'color'] as const
+
 const COLORS = ['#2563EB', '#7C3AED', '#059669', '#D97706', '#DC2626', '#0891B2', '#BE185D']
 
 const defaultSlots: AvailabilitySlot[] = [1, 2, 3, 4, 5].map(d => ({
@@ -74,9 +76,9 @@ export default function BookingPage() {
     setTypeLoading(true)
     try {
       if (editingType.id) {
-        await authFetch(`/api/session-types/${editingType.id}`, { method: 'put', data: editingType })
+        await authFetch(`/api/session-types/${editingType.id}`, { method: 'put', data: pick(editingType, [...SESSION_TYPE_FIELDS, 'active']) })
       } else {
-        await authFetch('/api/session-types', { method: 'post', data: editingType })
+        await authFetch('/api/session-types', { method: 'post', data: pick(editingType, SESSION_TYPE_FIELDS) })
       }
       await fetchSessionTypes()
       setShowTypeForm(false)

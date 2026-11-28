@@ -4,6 +4,14 @@ import { useAuth } from "@clerk/react"
 
 export const API_BASE = import.meta.env.VITE_API_URL || 'http://localhost:3001'
 
+// The server rejects unknown body fields, so screens that edit a whole record
+// send only its editable fields (not id, user_id, created_at, ...).
+export function pick<T extends object, K extends keyof T>(obj: T, keys: readonly K[]): Pick<T, K> {
+  const out = {} as Pick<T, K>
+  for (const k of keys) if (obj[k] !== undefined) out[k] = obj[k]
+  return out
+}
+
 export const UPGRADE_TO_ADD = 'Upgrade to keep adding clients, contracts and invoices.'
 
 // ── Types ─────────────────────────────────────────────────────

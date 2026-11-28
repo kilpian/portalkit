@@ -1,5 +1,5 @@
 import { useState, useEffect } from 'react'
-import { useApi } from '../../lib/api'
+import { useApi, pick } from '../../lib/api'
 import type { WorkflowSettings } from '../../lib/api'
 
 interface Toggle {
@@ -42,6 +42,12 @@ const TOGGLES: Toggle[] = [
   },
 ]
 
+const WORKFLOW_FIELDS = [
+  'send_welcome_on_client_create', 'send_contract_reminder_3_days', 'send_balance_reminder_7_days',
+  'send_questionnaire_on_booking', 'send_thank_you_on_delivery', 'send_review_request_on_delivery',
+  'welcome_message', 'thank_you_message', 'google_review_url', 'wedding_wire_url', 'the_knot_url', 'facebook_review_url',
+] as const
+
 const defaults: WorkflowSettings = {
   id: 0,
   user_id: 0,
@@ -81,7 +87,7 @@ export default function Workflows() {
   const save = async () => {
     setSaving(true)
     try {
-      const res = await authFetch('/api/workflow-settings', { method: 'put', data: settings })
+      const res = await authFetch('/api/workflow-settings', { method: 'put', data: pick(settings, WORKFLOW_FIELDS) })
       setSettings(res.data)
       setSaved(true)
       setTimeout(() => setSaved(false), 2000)

@@ -14,7 +14,7 @@
     "preview": "vite preview",
     "start": "node --env-file=.env server/index.js",
     "test": "node tests/smoke.test.js",
-    "test:unit": "node --test tests/pricing.test.js",
+    "test:unit": "node --test tests/pricing.test.js tests/validation.test.js",
     "test:watch": "nodemon tests/smoke.test.js"
   },
   "dependencies": {
@@ -53,7 +53,8 @@
     "sanitize-html": "^2.18.2",
     "stripe": "^22.1.1",
     "svix": "^1.93.0",
-    "twitter-api-v2": "^1.29.0"
+    "twitter-api-v2": "^1.29.0",
+    "zod": "^4.6.7"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",

@@ -1,11 +1,13 @@
 import { useState, useEffect } from 'react'
-import { useApi } from '../../lib/api'
+import { useApi, pick } from '../../lib/api'
 import type { PaymentLink } from '../../lib/api'
 import { CreateButton } from '../../components/TrialBanner'
 
 function formatCents(cents: number) {
   return (cents / 100).toLocaleString('en-US', { style: 'currency', currency: 'USD' })
 }
+
+const PAYMENT_LINK_FIELDS = ['title', 'description', 'amount_cents', 'allow_custom_amount', 'min_amount_cents', 'link_type'] as const
 
 const BLANK: Partial<PaymentLink> = { title: '', description: '', amount_cents: undefined, allow_custom_amount: false, min_amount_cents: 100, link_type: 'fixed' }
 
@@ -35,10 +37,10 @@ export default function PaymentLinks() {
     setSaving(true)
     try {
       if (editingId) {
-        const res = await authFetch(`/api/payment-links/${editingId}`, { method: 'put', data: form })
+        const res = await authFetch(`/api/payment-links/${editingId}`, { method: 'put', data: pick(form, [...PAYMENT_LINK_FIELDS, 'active']) })
         setLinks(prev => prev.map(l => l.id === editingId ? res.data : l))
       } else {
-        const res = await authFetch('/api/payment-links', { method: 'post', data: form })
+        const res = await authFetch('/api/payment-links', { method: 'post', data: pick(form, PAYMENT_LINK_FIELDS) })
         setLinks(prev => [res.data, ...prev])
       }
       setShowForm(false)

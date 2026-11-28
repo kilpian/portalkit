@@ -1,5 +1,5 @@
 import { useState, useEffect } from 'react'
-import { useApi } from '../../lib/api'
+import { useApi, pick } from '../../lib/api'
 import type { LeadForm, LeadSubmission } from '../../lib/api'
 import { usePortalAuth } from '../../context/AuthContext'
 import ConfirmModal from '../../components/ConfirmModal'
@@ -51,7 +51,7 @@ export default function LeadFormPage() {
   const save = async () => {
     setSaving(true)
     try {
-      const res = await authFetch('/api/lead-form', { method: 'put', data: form })
+      const res = await authFetch('/api/lead-form', { method: 'put', data: pick(form, ['headline', 'subheadline', 'fields', 'brand_color', 'active']) })
       setForm(res.data)
       setSaved(true)
       setTimeout(() => setSaved(false), 2000)
