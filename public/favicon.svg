@@ -1,4 +1,1 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">
-  <rect width="32" height="32" rx="6" fill="#1B4332"/>
-  <text x="16" y="22" font-family="Arial, sans-serif" font-size="14" font-weight="bold" fill="#C9A84C" text-anchor="middle">PK</text>
-</svg>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="PortalKit"><rect width="512" height="512" rx="112" fill="#1B4332"/><path d="M154.00,400.00 V238.00 A102.00,102.00 0 0 1 358.00,238.00 V400.00" fill="none" stroke="#FDFAF5" stroke-width="36.00" stroke-linecap="round"/><path d="M204.40,418.00 V268.00 A51.60,51.60 0 0 1 307.60,268.00 V418.00 Z" fill="#C8A96E"/></svg>

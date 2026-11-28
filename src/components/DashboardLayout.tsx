@@ -285,8 +285,8 @@ export default function DashboardLayout() {
         {isCollapsed ? (
           <span style={{ fontFamily: 'var(--font-display)', fontSize: '1rem', fontWeight: 800, color: '#C9A84C', letterSpacing: '-0.02em' }}>PK</span>
         ) : (
-          <span style={{ fontFamily: 'var(--font-display)', fontSize: '1.2rem', fontWeight: 800, color: '#FDFAF5', letterSpacing: '-0.03em' }}>
-            Portal<em style={{ fontStyle: 'normal', color: '#C9A84C' }}>Kit</em>
+          <span style={{ fontSize: '1.2rem', display: 'inline-flex' }}>
+            <img src="/portalkit-logo-dark.svg" alt="PortalKit" style={{ height: '1.3em', width: 'auto', display: 'block' }} />
           </span>
         )}
       </div>
@@ -566,8 +566,8 @@ export default function DashboardLayout() {
               <line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/>
             </svg>
           </button>
-          <span style={{ fontFamily: 'var(--font-display)', fontSize: '1.1rem', fontWeight: 800, color: '#FDFAF5', letterSpacing: '-0.03em' }}>
-            Portal<em style={{ fontStyle: 'normal', color: '#C9A84C' }}>Kit</em>
+          <span style={{ fontSize: '1.1rem', display: 'inline-flex' }}>
+            <img src="/portalkit-logo-dark.svg" alt="PortalKit" style={{ height: '1.3em', width: 'auto', display: 'block' }} />
           </span>
           <div style={{ width: 30 }} />
         </div>
