@@ -417,9 +417,11 @@ export default function DashboardLayout() {
               <NotificationBell onboardingDone={onboardingDone} />
             </div>
 
-            {/* Plan badge */}
-            <div style={{ marginBottom: 10 }}>
-              {isPaid ? (
+            {/* Plan badge: nothing until the account loads, so a page that reloads
+                mid-flow (e.g. /dashboard/upgraded after Stripe) doesn't flash a
+                guessed "Free trial" before the real plan arrives. */}
+            <div style={{ marginBottom: 10, minHeight: 22 }}>
+              {!portalUser ? null : isPaid ? (
                 <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: 11, fontWeight: 600, padding: '3px 10px', borderRadius: 99, background: 'rgba(52,211,153,0.14)', color: '#34D399', border: '1px solid rgba(52,211,153,0.28)' }}>
                   <span style={{ width: 6, height: 6, borderRadius: '50%', background: '#34D399', flexShrink: 0 }} />
                   Active
