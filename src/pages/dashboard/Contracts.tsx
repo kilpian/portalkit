@@ -5,6 +5,7 @@ import posthog from 'posthog-js'
 import { useApi, type Client, type Contract, type ContractTemplate } from '../../lib/api'
 import { usePortalAuth } from '../../context/AuthContext'
 import { escapeHtml } from '../../lib/escapeHtml'
+import { CreateButton } from '../../components/TrialBanner'
 
 const TEMPLATES = [
   {
@@ -397,10 +398,10 @@ export default function Contracts() {
           <h1 style={{ fontFamily: 'var(--font-display)', fontSize: 'clamp(20px, 3vw, 26px)', fontWeight: 800, color: 'var(--green)', letterSpacing: '-0.03em', marginBottom: 2 }}>Contracts</h1>
           <p style={{ fontSize: 13, color: 'var(--text-muted)' }}>{contracts.length} contract{contracts.length !== 1 ? 's' : ''}</p>
         </div>
-        <button onClick={openNew} className="btn btn-primary">
+        <CreateButton onClick={openNew} className="btn btn-primary">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
           New Contract
-        </button>
+        </CreateButton>
       </div>
 
       {/* List */}
@@ -413,7 +414,7 @@ export default function Contracts() {
           <div style={{ fontSize: 40, marginBottom: 16 }}>📝</div>
           <p style={{ fontSize: 16, fontWeight: 700, color: 'var(--text-primary)', marginBottom: 6, fontFamily: 'var(--font-display)' }}>No contracts yet</p>
           <p style={{ fontSize: 13, color: 'var(--text-dim)', marginBottom: 24 }}>Create a contract and send it to a client for review.</p>
-          <button onClick={openNew} className="btn btn-primary">Create First Contract</button>
+          <CreateButton onClick={openNew} className="btn btn-primary">Create First Contract</CreateButton>
         </div>
       ) : (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>

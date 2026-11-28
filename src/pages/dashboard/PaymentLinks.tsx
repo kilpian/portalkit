@@ -1,6 +1,7 @@
 import { useState, useEffect } from 'react'
 import { useApi } from '../../lib/api'
 import type { PaymentLink } from '../../lib/api'
+import { CreateButton } from '../../components/TrialBanner'
 
 function formatCents(cents: number) {
   return (cents / 100).toLocaleString('en-US', { style: 'currency', currency: 'USD' })
@@ -62,9 +63,9 @@ export default function PaymentLinks() {
           <h1 style={{ fontSize: 26, fontWeight: 700, color: '#111827', margin: 0 }}>Payment Links</h1>
           <p style={{ fontSize: 14, color: '#6B7280', marginTop: 6 }}>Create shareable links for tips, deposits, or custom payments.</p>
         </div>
-        <button onClick={openNew} style={{ background: '#111827', color: '#fff', border: 'none', borderRadius: 8, padding: '10px 20px', fontSize: 14, fontWeight: 500, cursor: 'pointer' }}>
+        <CreateButton onClick={openNew} style={{ background: '#111827', color: '#fff', border: 'none', borderRadius: 8, padding: '10px 20px', fontSize: 14, fontWeight: 500, cursor: 'pointer' }}>
           + New Link
-        </button>
+        </CreateButton>
       </div>
 
       {showForm && (
@@ -119,7 +120,7 @@ export default function PaymentLinks() {
           <div style={{ fontSize: 48, marginBottom: 16 }}>🔗</div>
           <p style={{ fontSize: 16, fontWeight: 700, color: '#111827', marginBottom: 8 }}>No payment links yet</p>
           <p style={{ fontSize: 14, color: '#6B7280', marginBottom: 24 }}>Create a shareable link for tips, deposits, or any one-time payment.</p>
-          <button onClick={openNew} style={{ background: '#111827', color: '#fff', border: 'none', borderRadius: 8, padding: '10px 20px', fontSize: 14, fontWeight: 500, cursor: 'pointer' }}>Create Payment Link</button>
+          <CreateButton onClick={openNew} style={{ background: '#111827', color: '#fff', border: 'none', borderRadius: 8, padding: '10px 20px', fontSize: 14, fontWeight: 500, cursor: 'pointer' }}>Create Payment Link</CreateButton>
         </div>
       ) : (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>

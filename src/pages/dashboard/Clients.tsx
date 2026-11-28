@@ -3,7 +3,7 @@ import { Link } from 'react-router-dom'
 import { useApi, usePolling, type Client, type CreateClientPayload } from '../../lib/api'
 import { usePortalAuth } from '../../context/AuthContext'
 import { ClientPortalContent } from '../ClientPortal'
-import { maybeNudge } from '../../components/TrialBanner'
+import { CreateButton, maybeNudge } from '../../components/TrialBanner'
 
 const STAGES = [
   { key: 'inquiry',      label: 'Inquiry',      color: '#6B7280' },
@@ -407,10 +407,10 @@ export default function Clients() {
               <option value="all">All Stages</option>
               {STAGES.map(s => <option key={s.key} value={s.key}>{s.label}</option>)}
             </select>
-            <button onClick={openNewClientPanel} className="btn btn-primary">
+            <CreateButton onClick={openNewClientPanel} className="btn btn-primary">
               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
               New Client
-            </button>
+            </CreateButton>
           </div>
         </div>
 
@@ -432,7 +432,7 @@ export default function Clients() {
             <div style={{ fontSize: 48, marginBottom: 16 }}>📸</div>
             <p style={{ fontSize: 16, fontWeight: 700, color: 'var(--text-primary)', marginBottom: 6, fontFamily: 'var(--font-display)' }}>No clients yet</p>
             <p style={{ fontSize: 13, color: 'var(--text-dim)', marginBottom: 24 }}>Add a client to generate their personal portal link.</p>
-            <button onClick={openNewClientPanel} className="btn btn-primary">Add Your First Client</button>
+            <CreateButton onClick={openNewClientPanel} className="btn btn-primary">Add Your First Client</CreateButton>
           </div>
         ) : (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 6, position: 'relative' }}>

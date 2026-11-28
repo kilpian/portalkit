@@ -1,6 +1,7 @@
 import { useState, useEffect } from 'react'
 import { useApi } from '../../lib/api'
 import type { Package, Proposal, Client } from '../../lib/api'
+import { CreateButton } from '../../components/TrialBanner'
 
 function formatCents(cents: number) {
   return (cents / 100).toLocaleString('en-US', { style: 'currency', currency: 'USD' })
@@ -378,7 +379,7 @@ export default function Proposals() {
             <div style={{ fontSize: 48, marginBottom: 16 }}>📦</div>
             <p style={{ fontSize: 16, fontWeight: 700, color: '#111827', marginBottom: 8 }}>No packages yet</p>
             <p style={{ fontSize: 14, color: '#6B7280', marginBottom: 24 }}>Create packages to include in your proposals.</p>
-            <button onClick={openNewPkg} style={{ background: '#111827', color: '#fff', border: 'none', borderRadius: 8, padding: '10px 20px', fontSize: 14, fontWeight: 500, cursor: 'pointer' }}>Create Package</button>
+            <CreateButton onClick={openNewPkg} style={{ background: '#111827', color: '#fff', border: 'none', borderRadius: 8, padding: '10px 20px', fontSize: 14, fontWeight: 500, cursor: 'pointer' }}>Create Package</CreateButton>
           </div>
         ) : (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
@@ -422,7 +423,7 @@ export default function Proposals() {
             <div style={{ fontSize: 48, marginBottom: 16 }}>📄</div>
             <p style={{ fontSize: 16, fontWeight: 700, color: '#111827', marginBottom: 8 }}>No proposals yet</p>
             <p style={{ fontSize: 14, color: '#6B7280', marginBottom: 24 }}>Create and send professional proposals to potential clients.</p>
-            <button onClick={openNewProp} style={{ background: '#111827', color: '#fff', border: 'none', borderRadius: 8, padding: '10px 20px', fontSize: 14, fontWeight: 500, cursor: 'pointer' }}>Create Proposal</button>
+            <CreateButton onClick={openNewProp} style={{ background: '#111827', color: '#fff', border: 'none', borderRadius: 8, padding: '10px 20px', fontSize: 14, fontWeight: 500, cursor: 'pointer' }}>Create Proposal</CreateButton>
           </div>
         ) : (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>

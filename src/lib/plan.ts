@@ -9,6 +9,11 @@ export function isCardlessTrial(user: PlanUser | null): boolean {
   return user?.plan === 'trial' && !user.stripe_subscription_id
 }
 
+// Trial ended: real data stays viewable, but nothing can be created or changed.
+export function isTrialReadOnly(user: PlanUser | null): boolean {
+  return user?.plan === 'trial' && !!user.trial_ends_at && new Date(user.trial_ends_at) <= new Date()
+}
+
 export function isTrialActive(user: PlanUser | null): boolean {
   if (!user) return false
   // Mirrors the server allow list: a trial needs an end date in the future.

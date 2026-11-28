@@ -1,7 +1,7 @@
 import { useEffect, useState, useRef } from 'react'
 import posthog from 'posthog-js'
 import { useApi, type Client, type Invoice } from '../../lib/api'
-import { maybeNudge } from '../../components/TrialBanner'
+import { CreateButton, maybeNudge } from '../../components/TrialBanner'
 
 function formatMoney(cents: number) {
   return new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' }).format(cents / 100)
@@ -186,10 +186,10 @@ export default function Invoices() {
           <h1 style={{ fontFamily: 'var(--font-display)', fontSize: 'clamp(20px, 3vw, 26px)', fontWeight: 800, color: 'var(--green)', letterSpacing: '-0.03em', marginBottom: 2 }}>Invoices</h1>
           <p style={{ fontSize: 13, color: 'var(--text-muted)' }}>{invoices.length} invoice{invoices.length !== 1 ? 's' : ''}</p>
         </div>
-        <button onClick={openNew} className="btn btn-primary">
+        <CreateButton onClick={openNew} className="btn btn-primary">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
           New Invoice
-        </button>
+        </CreateButton>
       </div>
 
       {/* Stats row */}
@@ -219,7 +219,7 @@ export default function Invoices() {
           <div style={{ fontSize: 40, marginBottom: 16 }}>💳</div>
           <p style={{ fontSize: 16, fontWeight: 700, color: 'var(--text-primary)', marginBottom: 6, fontFamily: 'var(--font-display)' }}>No invoices yet</p>
           <p style={{ fontSize: 13, color: 'var(--text-dim)', marginBottom: 24 }}>Create an invoice to send to your clients.</p>
-          <button onClick={openNew} className="btn btn-primary">Create First Invoice</button>
+          <CreateButton onClick={openNew} className="btn btn-primary">Create First Invoice</CreateButton>
         </div>
       ) : (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>

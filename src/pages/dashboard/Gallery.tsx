@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { useApi, type Client, type Gallery as GalleryType, type GalleryFile } from '../../lib/api'
+import { CreateButton } from '../../components/TrialBanner'
 
 type View = 'list' | 'gallery'
 
@@ -272,7 +273,7 @@ export default function GalleryPage() {
               <button onClick={() => setListMode('grid')} style={{ padding: '6px 11px', border: 'none', cursor: 'pointer', background: listMode === 'grid' ? 'var(--green)' : 'transparent', color: listMode === 'grid' ? '#fff' : 'var(--text-dim)', fontSize: 14, lineHeight: 1 }} title="Grid view">⊞</button>
               <button onClick={() => setListMode('list')} style={{ padding: '6px 11px', border: 'none', borderLeft: '1px solid var(--border)', cursor: 'pointer', background: listMode === 'list' ? 'var(--green)' : 'transparent', color: listMode === 'list' ? '#fff' : 'var(--text-dim)', fontSize: 14, lineHeight: 1 }} title="List view">☰</button>
             </div>
-            <button onClick={() => setShowNew(true)} className="btn btn-primary" style={{ whiteSpace: 'nowrap' }}>+ New Gallery</button>
+            <CreateButton onClick={() => setShowNew(true)} className="btn btn-primary" style={{ whiteSpace: 'nowrap' }}>+ New Gallery</CreateButton>
           </div>
         </div>
 
@@ -285,7 +286,7 @@ export default function GalleryPage() {
             <div style={{ fontSize: 48, marginBottom: 12 }}>🖼️</div>
             <p style={{ fontSize: 16, fontWeight: 700, color: 'var(--text-primary)', marginBottom: 8 }}>No galleries yet</p>
             <p style={{ fontSize: 14, color: 'var(--text-dim)', marginBottom: 20 }}>Create your first gallery to start delivering photos to clients.</p>
-            <button onClick={() => setShowNew(true)} className="btn btn-primary">Create Gallery →</button>
+            <CreateButton onClick={() => setShowNew(true)} className="btn btn-primary">Create Gallery →</CreateButton>
           </div>
         ) : listMode === 'grid' ? (
           <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill,minmax(260px,1fr))', gap: 16 }}>

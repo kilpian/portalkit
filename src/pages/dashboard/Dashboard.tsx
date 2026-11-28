@@ -4,7 +4,6 @@ import { useUser } from "@clerk/react"
 import { usePortalAuth } from '../../context/AuthContext'
 import { useApi, type DashboardStats, type Client } from '../../lib/api'
 import { isCardlessTrial } from '../../lib/plan'
-import { openCheckout } from '../../components/TrialBanner'
 import UpgradeModal from '../../components/UpgradeModal'
 import FeedbackCard from '../../components/FeedbackCard'
 import OnboardingChecklist from '../../components/OnboardingChecklist'
@@ -101,8 +100,9 @@ export default function Dashboard() {
   useEffect(() => {
     const handler = () => {
       if (!user?.onboarding_completed) return
-      if (isCardlessTrial(user)) openCheckout()
-      else setShowUpgradeModal(true)
+      // Card-less trials: TrialBanner (on every dashboard page) opens the picker.
+      if (isCardlessTrial(user)) return
+      setShowUpgradeModal(true)
     }
     window.addEventListener('pk:upgrade-required', handler)
     return () => window.removeEventListener('pk:upgrade-required', handler)

@@ -3507,6 +3507,7 @@ async function requireAuth(req, res, next) {
         if (req.method === 'GET' && (readOnly || blurReadRoutes.includes(req.path))) return next()
         return res.status(402).json({
           error: 'Trial expired',
+          code: 'trial_expired',
           message: 'Your 14-day trial has ended. Please upgrade to continue.',
           upgradeRequired: true,
         })

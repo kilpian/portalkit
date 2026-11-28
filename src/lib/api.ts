@@ -4,6 +4,8 @@ import { useAuth } from "@clerk/react"
 
 export const API_BASE = import.meta.env.VITE_API_URL || 'http://localhost:3001'
 
+export const UPGRADE_TO_ADD = 'Upgrade to keep adding clients, contracts and invoices.'
+
 // ── Types ─────────────────────────────────────────────────────
 // These are re-exported here so dashboard pages only need one import.
 
@@ -446,8 +448,14 @@ export function useApi() {
           // Trial/subscription required. Don't hard-redirect (and never to hosted
           // Stripe) — let the app surface the embedded upgrade modal in place so
           // the user keeps their context. Dashboard listens for this event.
+          const code = error.response.data?.code
+          if (code === 'trial_expired') {
+            // Read-only trial: the picker explains this, so any inline error the
+            // page shows says the same thing instead of a bare "Trial expired".
+            error.response.data = { ...error.response.data, error: UPGRADE_TO_ADD, message: UPGRADE_TO_ADD }
+          }
           if (typeof window !== 'undefined') {
-            window.dispatchEvent(new CustomEvent('pk:upgrade-required'))
+            window.dispatchEvent(new CustomEvent('pk:upgrade-required', { detail: { code } }))
           }
         }
         if (error.response?.status === 403 && error.response?.data?.error === 'onboarding_required') {

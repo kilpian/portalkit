@@ -1,14 +1,25 @@
-import { useState, useEffect, useRef } from 'react'
+import { useState, useEffect, useRef, type ButtonHTMLAttributes } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import { usePortalAuth } from '../context/AuthContext'
-import { useApi } from '../lib/api'
-import { trialDaysLeft, isCardlessTrial } from '../lib/plan'
+import { useApi, UPGRADE_TO_ADD } from '../lib/api'
+import { trialDaysLeft, isCardlessTrial, isTrialReadOnly } from '../lib/plan'
 
 // Opens the plan picker from anywhere (Settings, nudge, emails via ?upgrade=1).
 export const openCheckout = () => window.dispatchEvent(new Event('pk:open-checkout'))
 // Fired after a first portal send / first invoice when the server says so.
 export const maybeNudge = (data: { upgrade_nudge?: boolean } | undefined) => {
   if (data?.upgrade_nudge) window.dispatchEvent(new Event('pk:upgrade-nudge'))
+}
+
+// Read-only trial: open the picker explaining why, instead of letting a form fail.
+const upgradeToAdd = () => window.dispatchEvent(new CustomEvent('pk:upgrade-required', { detail: { code: 'trial_expired' } }))
+
+// Primary "create" button. In a read-only (ended) trial it becomes "Upgrade to add"
+// and opens the picker, so nobody fills in a form that can't be saved.
+export function CreateButton({ onClick, children, ...rest }: ButtonHTMLAttributes<HTMLButtonElement>) {
+  const { user } = usePortalAuth()
+  if (isTrialReadOnly(user)) return <button {...rest} onClick={upgradeToAdd}>Upgrade to add</button>
+  return <button {...rest} onClick={onClick}>{children}</button>
 }
 
 const PLANS = {
@@ -47,7 +58,10 @@ function chargeDate(trialEndsAt?: string) {
   return new Date(t).toLocaleDateString('en-US', { month: 'long', day: 'numeric', year: 'numeric', timeZone: 'UTC' })
 }
 
-function CheckoutPicker({ onClose, nudge, trialEndsAt }: { onClose: () => void; nudge: boolean; trialEndsAt?: string }) {
+type PickerMode = 'upgrade' | 'nudge' | 'write'
+
+function CheckoutPicker({ onClose, mode, trialEndsAt }: { onClose: () => void; mode: PickerMode; trialEndsAt?: string }) {
+  const nudge = mode === 'nudge'
   const { authFetch } = useApi()
   const ref = useDialog(onClose)
   const later = chargeDate(trialEndsAt)
@@ -76,7 +90,8 @@ function CheckoutPicker({ onClose, nudge, trialEndsAt }: { onClose: () => void; 
           {nudge ? 'Nice, your first one is out' : 'Upgrade PortalKit'}
         </h2>
         <p style={{ fontSize: 14, color: 'var(--text-dim)', marginBottom: 18, lineHeight: 1.5 }}>
-          {nudge ? 'Keep it running after your trial. Upgrade whenever you\'re ready, no rush.' : 'Keep every portal, contract and invoice running.'}
+          {nudge ? 'Keep it running after your trial. Upgrade whenever you\'re ready, no rush.'
+            : mode === 'write' ? UPGRADE_TO_ADD : 'Keep every portal, contract and invoice running.'}
         </p>
         <div role="radiogroup" style={{ display: 'grid', gap: 8, marginBottom: 16 }}>
           {(Object.keys(PLANS) as Array<keyof typeof PLANS>).map(k => (
@@ -122,17 +137,22 @@ function ExpiryModal({ onClose, onUpgrade }: { onClose: () => void; onUpgrade: (
 export default function TrialBanner() {
   const { user } = usePortalAuth()
   const [searchParams, setSearchParams] = useSearchParams()
-  const [picker, setPicker] = useState<null | 'upgrade' | 'nudge'>(null)
+  const [picker, setPicker] = useState<null | PickerMode>(null)
   const [expiryOpen, setExpiryOpen] = useState(false)
 
   useEffect(() => {
     const open = () => setPicker('upgrade')
     const nudge = () => setPicker('nudge')
+    // Any write refused because the trial ended (402 trial_expired, from authFetch
+    // on any page, or a read-only CreateButton) opens the picker with the reason.
+    const write = (e: Event) => { if ((e as CustomEvent).detail?.code === 'trial_expired') setPicker('write') }
     window.addEventListener('pk:open-checkout', open)
     window.addEventListener('pk:upgrade-nudge', nudge)
+    window.addEventListener('pk:upgrade-required', write)
     return () => {
       window.removeEventListener('pk:open-checkout', open)
       window.removeEventListener('pk:upgrade-nudge', nudge)
+      window.removeEventListener('pk:upgrade-required', write)
     }
   }, [])
 
@@ -187,7 +207,7 @@ export default function TrialBanner() {
         </button>
       </div>
       {expiryOpen && !picker && <ExpiryModal onClose={() => setExpiryOpen(false)} onUpgrade={() => { setExpiryOpen(false); setPicker('upgrade') }} />}
-      {picker && <CheckoutPicker nudge={picker === 'nudge'} trialEndsAt={user?.trial_ends_at} onClose={() => setPicker(null)} />}
+      {picker && <CheckoutPicker mode={picker} trialEndsAt={user?.trial_ends_at} onClose={() => setPicker(null)} />}
     </>
   )
 }
