@@ -1,5 +1,7 @@
 import { useState, useEffect, useRef, type ButtonHTMLAttributes } from 'react'
 import { createPortal } from 'react-dom'
+import { loadStripe, type Stripe } from '@stripe/stripe-js'
+import { EmbeddedCheckoutProvider, EmbeddedCheckout } from '@stripe/react-stripe-js'
 import { useSearchParams } from 'react-router-dom'
 import { usePortalAuth } from '../context/AuthContext'
 import { useApi, UPGRADE_TO_ADD } from '../lib/api'
@@ -35,8 +37,13 @@ function useDialog(onClose: () => void) {
   const ref = useRef<HTMLDivElement>(null)
   useEffect(() => {
     const prev = document.activeElement as HTMLElement | null
-    const items = () => Array.from(ref.current?.querySelectorAll<HTMLElement>('button, a[href], input, [tabindex]:not([tabindex="-1"])') ?? []).filter(el => !el.hasAttribute('disabled'))
+    const items = () => Array.from(ref.current?.querySelectorAll<HTMLElement>('button, a[href], input, iframe, [tabindex]:not([tabindex="-1"])') ?? []).filter(el => !el.hasAttribute('disabled'))
     items()[0]?.focus()
+    // Keystrokes inside Stripe's iframe never reach this document, so Tab can leave
+    // the dialog from there; pull focus back in whenever it lands outside.
+    const onFocusIn = (e: FocusEvent) => {
+      if (ref.current && e.target instanceof Node && !ref.current.contains(e.target)) items()[0]?.focus()
+    }
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') { e.preventDefault(); onClose(); return }
       if (e.key !== 'Tab') return
@@ -47,7 +54,12 @@ function useDialog(onClose: () => void) {
       else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus() }
     }
     document.addEventListener('keydown', onKey)
-    return () => { document.removeEventListener('keydown', onKey); prev?.focus?.() }
+    document.addEventListener('focusin', onFocusIn)
+    return () => {
+      document.removeEventListener('keydown', onKey)
+      document.removeEventListener('focusin', onFocusIn)
+      prev?.focus?.()
+    }
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
   return ref
@@ -63,6 +75,10 @@ function chargeDate(trialEndsAt?: string) {
 
 type PickerMode = 'upgrade' | 'nudge' | 'write'
 
+// Stripe.js loads only when someone actually opens Checkout.
+let stripePromise: Promise<Stripe | null> | null = null
+const getStripe = () => (stripePromise ??= loadStripe(import.meta.env.VITE_STRIPE_PUBLISHABLE_KEY as string))
+
 function CheckoutPicker({ onClose, mode, trialEndsAt }: { onClose: () => void; mode: PickerMode; trialEndsAt?: string }) {
   const nudge = mode === 'nudge'
   const { authFetch } = useApi()
@@ -71,24 +87,47 @@ function CheckoutPicker({ onClose, mode, trialEndsAt }: { onClose: () => void; m
   const [cycle, setCycle] = useState<'monthly' | 'annual'>('annual')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+  // Set once the plan is chosen: Stripe's embedded Checkout replaces the plan list.
+  const [clientSecret, setClientSecret] = useState<string | null>(null)
 
   const go = async () => {
     setBusy(true)
     setError('')
     try {
       const res = await authFetch('/api/stripe/create-checkout', { method: 'post', data: { billingCycle: cycle } })
-      window.location.href = res.data.url
+      setClientSecret(res.data.clientSecret)
     } catch (err: unknown) {
       const e = err as { response?: { data?: { error?: string } } }
       setError(e.response?.data?.error || 'Could not start checkout. Please try again.')
+    } finally {
       setBusy(false)
     }
   }
 
+  // The focused Continue button unmounts when Checkout appears (and vice versa),
+  // so put focus on the first control of the new step.
+  useEffect(() => { ref.current?.querySelector<HTMLElement>('button')?.focus() }, [clientSecret, ref])
+
+  const closeBtn = <button onClick={onClose} aria-label="Close" style={{ position: 'absolute', top: 12, right: 14, background: 'none', border: 'none', fontSize: 22, color: 'var(--text-dim)', cursor: 'pointer' }}>×</button>
+
   return createPortal(
     <div ref={ref} role="dialog" aria-modal="true" aria-labelledby="pk-checkout-title" style={{ position: 'fixed', inset: 0, zIndex: 10000, background: 'rgba(0,0,0,0.6)', display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 16 }}>
+      {clientSecret ? (
+      <div className="card" style={{ padding: '48px 12px 12px', maxWidth: 560, width: '100%', position: 'relative', maxHeight: 'calc(100vh - 32px)', overflowY: 'auto' }}>
+        <button onClick={() => setClientSecret(null)} style={{ position: 'absolute', top: 12, left: 14, background: 'none', border: 'none', fontSize: 14, fontWeight: 600, color: 'var(--green)', cursor: 'pointer' }}>
+          ← Change plan
+        </button>
+        {closeBtn}
+        <h2 id="pk-checkout-title" style={{ position: 'absolute', width: 1, height: 1, overflow: 'hidden', clip: 'rect(0 0 0 0)' }}>
+          Upgrade PortalKit: {PLANS[cycle].label} plan
+        </h2>
+        <EmbeddedCheckoutProvider key={clientSecret} stripe={getStripe()} options={{ clientSecret }}>
+          <EmbeddedCheckout />
+        </EmbeddedCheckoutProvider>
+      </div>
+      ) : (
       <div className="card" style={{ padding: '32px 28px', maxWidth: 420, width: '100%', position: 'relative' }}>
-        <button onClick={onClose} aria-label="Close" style={{ position: 'absolute', top: 12, right: 14, background: 'none', border: 'none', fontSize: 22, color: 'var(--text-dim)', cursor: 'pointer' }}>×</button>
+        {closeBtn}
         <h2 id="pk-checkout-title" style={{ fontFamily: 'var(--font-display)', fontSize: 22, fontWeight: 800, color: 'var(--green)', marginBottom: 6 }}>
           {nudge ? 'Nice, your first one is out' : 'Upgrade PortalKit'}
         </h2>
@@ -106,7 +145,7 @@ function CheckoutPicker({ onClose, mode, trialEndsAt }: { onClose: () => void; m
           ))}
         </div>
         <button onClick={go} disabled={busy} className="btn btn-primary" style={{ width: '100%' }}>
-          {busy ? 'Opening secure checkout…' : 'Continue to checkout →'}
+          {busy ? 'Loading secure checkout…' : 'Continue to checkout →'}
         </button>
         <p style={{ marginTop: 10, fontSize: 12, color: 'var(--text-dim)', textAlign: 'center', lineHeight: 1.5 }}>
           {later
@@ -116,6 +155,7 @@ function CheckoutPicker({ onClose, mode, trialEndsAt }: { onClose: () => void; m
         </p>
         {error && <p role="alert" style={{ color: '#A32D2D', fontSize: 13, marginTop: 8, textAlign: 'center' }}>{error}</p>}
       </div>
+      )}
     </div>
   , document.body)
 }

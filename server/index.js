@@ -4086,12 +4086,14 @@ app.post('/api/stripe/create-checkout', requireAuth, async (req, res) => {
       custom_text: {
         submit: { message: `${terms} Renews automatically. Cancel anytime in Settings. By subscribing you agree to the [Terms of Service](https://getportalkit.com/terms).` },
       },
-      success_url: `${frontendUrl}/dashboard/settings?upgraded=true`,
-      cancel_url: `${frontendUrl}/dashboard/settings?cancelled=true`,
+      // Embedded Checkout (mounted in the in-app Upgrade picker). Stripe sends the
+      // customer to return_url after paying; that page waits for the webhook.
+      ui_mode: 'embedded_page',
+      return_url: `${frontendUrl}/dashboard/upgraded?session_id={CHECKOUT_SESSION_ID}`,
       metadata: { userId: String(req.userId), billingCycle },
     })
 
-    res.json({ url: session.url })
+    res.json({ clientSecret: session.client_secret })
   } catch (err) {
     console.error('Checkout error:', err)
     res.status(500).json({ error: 'Failed to create checkout session' })

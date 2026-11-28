@@ -18,6 +18,7 @@ import Invoices from './pages/dashboard/Invoices'
 import Files from './pages/dashboard/Files'
 import Messages from './pages/dashboard/Messages'
 import Settings from './pages/dashboard/Settings'
+import Upgraded from './pages/dashboard/Upgraded'
 import Setup from './pages/dashboard/Setup'
 import Questionnaires from './pages/dashboard/Questionnaires'
 import Booking from './pages/dashboard/Booking'
@@ -72,6 +73,7 @@ export default function App() {
             <Route path="proposals" element={<Proposals />} />
             <Route path="messages" element={<Messages />} />
             <Route path="settings" element={<Settings />} />
+            <Route path="upgraded" element={<Upgraded />} />
             <Route path="setup" element={<Setup />} />
             <Route path="content" element={<ContentEngine />} />
             <Route path="customers" element={<Customers />} />
