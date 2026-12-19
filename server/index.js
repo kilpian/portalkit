@@ -23,11 +23,14 @@ import sanitizeHtml from 'sanitize-html'
 import { payLinkChargeAmount, invoicePaidInFull } from './pricing.js'
 import { findSchema, validateBody, EXEMPT, MULTIPART } from './schemas.js'
 import { slidingCounter, createThrottle } from './alerts.js'
-import { S3Client, PutObjectCommand, DeleteObjectCommand } from '@aws-sdk/client-s3'
+import { S3Client, PutObjectCommand, DeleteObjectCommand, ListObjectsV2Command } from '@aws-sdk/client-s3'
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner'
 import { GetObjectCommand } from '@aws-sdk/client-s3'
 import { TwitterApi } from 'twitter-api-v2'
 import path from 'path'
+import os from 'os'
+import { execFile } from 'child_process'
+import { promisify } from 'util'
 import { fileURLToPath } from 'url'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
@@ -153,7 +156,7 @@ function recordAuthFailure(req, kind) {
 }
 
 function adminSecretOk(req, provided) {
-  if (secureCompare(provided, process.env.ADMIN_SECRET)) return true
+  if (secureCompare(provided, process.env.ADMIN_SECRET)) { noteAdminLogin(req); return true }
   recordAuthFailure(req, 'wrong admin secret')
   return false
 }
@@ -172,20 +175,19 @@ app.use((req, res, next) => {
   next()
 })
 
-// Admin route from an IP never seen on admin routes before (remembered in the DB).
-app.use((req, res, next) => {
-  if (!req.path.startsWith('/api/admin/')) return next()
+// Successful admin login (right secret, or an admin's Clerk session) from an IP
+// never seen before (remembered in the DB). Failed attempts go to the daily summary.
+function noteAdminLogin(req) {
   const ip = req.ip || 'unknown'
   pool.query(
     'INSERT INTO admin_route_ips (ip, first_path) VALUES ($1, $2) ON CONFLICT (ip) DO NOTHING RETURNING ip',
     [ip, `${req.method} ${req.path}`]
   ).then(r => {
-    if (r.rowCount) alertThrottled('admin_new_ip', 'Admin route hit from a new IP', {
+    if (r.rowCount) alertThrottled('admin_new_ip', 'Admin login from a new IP', {
       IP: ip, Route: `${req.method} ${req.path}`, 'User agent': String(req.headers['user-agent'] || '').slice(0, 200),
-    }, 'First request to an admin route from this address. If this was not you, rotate ADMIN_SECRET.')
+    }, 'First successful admin login from this address. If this was not you, rotate ADMIN_SECRET.')
   }).catch(e => console.error('Admin IP check failed:', e.message))
-  next()
-})
+}
 
 if (!process.env.DATABASE_URL) throw new Error('DATABASE_URL environment variable is required')
 if (!process.env.CLERK_SECRET_KEY) throw new Error('CLERK_SECRET_KEY environment variable is required')
@@ -798,22 +800,27 @@ async function recordLoginFailure(ip) {
   failedLogins.set(ip, timestamps)
 
   if (timestamps.length >= FAIL_LIMIT) {
-    try {
-      const expiresAt = new Date(now + AUTO_BAN_HOURS * 60 * 60 * 1000)
-      await pool.query(
-        `INSERT INTO ip_bans (ip, reason, banned_by, expires_at, is_active)
-         VALUES ($1, $2, 'system', $3, true)
-         ON CONFLICT (ip) DO UPDATE SET is_active=true, banned_at=NOW(), expires_at=$3, reason=$2`,
-        [ip, `Auto-banned: ${timestamps.length} failed auth attempts in 15 min`, expiresAt]
-      )
-      failedLogins.delete(ip)
-      console.log(`🚫 Auto-banned an IP for ${AUTO_BAN_HOURS}h after ${timestamps.length} failed attempts`)
-      alertThrottled('auto_ban', `IP auto-banned for ${AUTO_BAN_HOURS}h`, {
-        IP: ip, Reason: `${timestamps.length} failed auth attempts in 15 min`, 'Ban expires': expiresAt.toISOString(),
-      }, 'Lift it with DELETE /api/admin/ip-bans/:ip if this was a mistake.')
-    } catch (err) {
-      console.error('Auto-ban insert error:', err.message)
-    }
+    failedLogins.delete(ip)
+    await banIp(ip, `${timestamps.length} failed auth attempts in 15 min`)
+  }
+}
+
+async function banIp(ip, reason) {
+  if (ip === 'unknown') return
+  try {
+    const expiresAt = new Date(Date.now() + AUTO_BAN_HOURS * 60 * 60 * 1000)
+    await pool.query(
+      `INSERT INTO ip_bans (ip, reason, banned_by, expires_at, is_active)
+       VALUES ($1, $2, 'system', $3, true)
+       ON CONFLICT (ip) DO UPDATE SET is_active=true, banned_at=NOW(), expires_at=$3, reason=$2`,
+      [ip, `Auto-banned: ${reason}`, expiresAt]
+    )
+    console.log(`🚫 Auto-banned an IP for ${AUTO_BAN_HOURS}h: ${reason}`)
+    alertThrottled('auto_ban', `IP auto-banned for ${AUTO_BAN_HOURS}h`, {
+      IP: ip, Reason: reason, 'Ban expires': expiresAt.toISOString(),
+    }, 'Lift it with DELETE /api/admin/ip-bans/:ip if this was a mistake.')
+  } catch (err) {
+    console.error('Auto-ban insert error:', err.message)
   }
 }
 
@@ -834,6 +841,71 @@ app.use(async (req, res, next) => {
   }
   next()
 })
+
+// /api/admin: 30 requests/min per IP, and 5 failures (401/403/404) in 60s bans the
+// IP for 24h. Judged on the final status code, so every failure counts: no token,
+// wrong secret, non-admin account, or a probed path that doesn't exist. The older
+// recordAuthFailure path only saw the middle two, so a header-less scan never counted.
+const adminFailures = slidingCounter(60e3)
+const ADMIN_FAIL_LIMIT = 5
+app.use('/api/admin', rateLimit({
+  windowMs: 60e3, max: 30,
+  keyGenerator: req => ipKeyGenerator(req.ip),
+  message: { error: 'Too many requests.' },
+  standardHeaders: true, legacyHeaders: false,
+}), (req, res, next) => {
+  res.on('finish', () => {
+    if (![401, 403, 404].includes(res.statusCode)) return
+    const ip = req.ip || 'unknown'
+    pool.query('INSERT INTO admin_blocked (ip, path, status) VALUES ($1, $2, $3)',
+      [ip, `${req.method} ${req.originalUrl}`.slice(0, 300), res.statusCode]).catch(() => {})
+    if (adminFailures(ip) === ADMIN_FAIL_LIMIT) banIp(ip, `${ADMIN_FAIL_LIMIT} failed admin requests in 60s`)
+  })
+  next()
+})
+
+// Once a day: what /api/admin refused in the last 24h. Rows older than 30 days are dropped.
+// Nightly pg_dump (custom format) to a PRIVATE R2 bucket, keeping 14 days. Never the
+// files bucket: that one is served publicly via R2_PUBLIC_URL.
+// Restore: pg_restore --clean --if-exists --no-owner -d <url> portalkit-YYYY-MM-DD.dump
+const BACKUP_KEEP_DAYS = 14
+async function backupDatabase() {
+  const bucket = process.env.R2_BACKUP_BUCKET
+  if (!r2 || !bucket) throw new Error('R2 or R2_BACKUP_BUCKET not configured')
+  const day = new Date().toISOString().slice(0, 10)
+  const file = path.join(os.tmpdir(), `portalkit-${day}.dump`)
+  try {
+    const dbUrl = process.env.DATABASE_URL
+    // execFile's error message holds the command line, i.e. the DB password: report stderr only.
+    await promisify(execFile)('pg_dump', ['-Fc', '--no-owner', '-f', file, dbUrl], { timeout: 15 * 60e3 }).catch(e => {
+      throw new Error(`pg_dump failed: ${String(e.stderr || e.code || 'unknown').replaceAll(dbUrl, '<DATABASE_URL>').trim().slice(0, 500)}`)
+    })
+    const body = await fs.promises.readFile(file)
+    await r2.send(new PutObjectCommand({ Bucket: bucket, Key: `db/portalkit-${day}.dump`, Body: body }))
+    const cutoff = new Date(Date.now() - BACKUP_KEEP_DAYS * 86400e3).toISOString().slice(0, 10)
+    const { Contents = [] } = await r2.send(new ListObjectsV2Command({ Bucket: bucket, Prefix: 'db/' }))
+    for (const { Key } of Contents) {
+      const d = Key.match(/(\d{4}-\d{2}-\d{2})\.dump$/)?.[1]
+      if (d && d < cutoff) await r2.send(new DeleteObjectCommand({ Bucket: bucket, Key }))
+    }
+    console.log(`💾 DB backup uploaded: db/portalkit-${day}.dump (${(body.length / 1e6).toFixed(1)} MB)`)
+    return { key: `db/portalkit-${day}.dump`, bytes: body.length }
+  } finally {
+    fs.promises.unlink(file).catch(() => {})
+  }
+}
+
+async function sendAdminBlockedSummary() {
+  const { rows } = await pool.query(
+    `SELECT ip, COUNT(*)::int AS n, MIN(at) AS first_at, MAX(at) AS last_at
+     FROM admin_blocked WHERE at > NOW() - INTERVAL '24 hours' GROUP BY ip ORDER BY n DESC LIMIT 50`)
+  await pool.query(`DELETE FROM admin_blocked WHERE at < NOW() - INTERVAL '30 days'`)
+  if (!rows.length) return
+  const total = rows.reduce((t, r) => t + r.n, 0)
+  await alertAdmin(`Admin routes: ${total} blocked attempts from ${rows.length} IPs (24h)`,
+    Object.fromEntries(rows.map(r => [r.ip, `${r.n} attempts, ${new Date(r.first_at).toISOString()} → ${new Date(r.last_at).toISOString()}`])),
+    'Requests to /api/admin that got 401, 403 or 404. 5 within 60 seconds bans the IP for 24 hours.')
+}
 
 const aiLimiter = rateLimit({
   windowMs: 60 * 60 * 1000,
@@ -1245,6 +1317,7 @@ async function initDb() {
       await pool.query('ALTER TABLE users ADD COLUMN IF NOT EXISTS cancel_requested_at TIMESTAMPTZ').catch(() => {})
       await pool.query('ALTER TABLE users ADD COLUMN IF NOT EXISTS age_confirmed_at TIMESTAMPTZ').catch(() => {})
       await pool.query(`CREATE TABLE IF NOT EXISTS admin_route_ips (ip TEXT PRIMARY KEY, first_path TEXT, first_seen TIMESTAMPTZ DEFAULT NOW())`).catch(() => {})
+      await pool.query(`CREATE TABLE IF NOT EXISTS admin_blocked (ip TEXT, path TEXT, status INT, at TIMESTAMPTZ DEFAULT NOW())`).catch(() => {})
       // One-time: bcrypt any gallery password still stored in plaintext (pre-hashing rows).
       try {
         const legacy = await pool.query(`SELECT id, password FROM galleries WHERE password IS NOT NULL AND password <> '' AND password !~ '^\\$2[aby]\\$[0-9]{2}\\$'`)
@@ -3417,6 +3490,12 @@ async function runDailyJobs() {
       console.error('Auto-purge dry run error:', e.message)
     }
   }
+  if (hour === 3) {
+    await backupDatabase().catch(e => alertAdmin('Nightly database backup failed', { Error: e.message }))
+  }
+  if (hour === 8) {
+    await sendAdminBlockedSummary().catch(e => console.error('Admin blocked summary error:', e.message))
+  }
   if (hour === 5) {
     await reconcileStripeSubscriptions().catch(e => alertAdmin('Stripe reconciliation job failed', { Error: e.message }))
   }
@@ -3642,6 +3721,7 @@ function requireAdmin(req, res, next) {
       recordAuthFailure(req, 'non-admin account on admin route')
       return res.status(403).json({ error: 'Forbidden' })
     }
+    noteAdminLogin(req)
     next()
   })
 }
@@ -9035,21 +9115,6 @@ Return ONLY valid JSON (no markdown fences) with these exact fields:
   }
 })
 
-app.post('/api/admin/generate-reddit-content', async (req, res) => {
-  if (!checkAdminSecret(req, res)) return
-  try {
-    await monitorRedditAndGenerateContent()
-    res.json({ success: true })
-  } catch (err) { serverError(res, err) }
-})
-
-app.post('/api/admin/reddit-content', requireAdmin, async (req, res) => {
-  try {
-    await monitorRedditAndGenerateContent()
-    res.json({ success: true })
-  } catch (err) { serverError(res, err) }
-})
-
 app.get('/api/admin/generated-content', requireAdmin, async (req, res) => {
   try {
     const result = await pool.query('SELECT * FROM generated_content ORDER BY created_at DESC LIMIT 50')
@@ -9145,280 +9210,14 @@ app.get('/api/admin/customers', requireAdmin, async (req, res) => {
   }
 })
 
-// ── ADMIN: COLD OUTREACH ──────────────────────────────────────
-
-app.post('/api/admin/cold-contacts/import', requireAdmin, async (req, res) => {
-  try {
-    const { contacts } = req.body
-    if (!Array.isArray(contacts) || contacts.length === 0) {
-      return res.status(400).json({ error: 'contacts array required' })
-    }
-
-    let added = 0
-    const skipped = []
-    const skippedReasons = []
-
-    for (const c of contacts) {
-      const email = (c.email || '').toLowerCase().trim()
-      if (!email || !email.includes('@')) {
-        skipped.push(email)
-        skippedReasons.push(`${email}: invalid email`)
-        continue
-      }
-
-      const suppressed = await pool.query(
-        'SELECT 1 FROM cold_suppression WHERE LOWER(email)=$1', [email]
-      )
-      if (suppressed.rows.length > 0) {
-        skipped.push(email)
-        skippedReasons.push(`${email}: on suppression list`)
-        continue
-      }
-
-      const existingUser = await pool.query(
-        'SELECT 1 FROM users WHERE LOWER(email)=$1', [email]
-      )
-      if (existingUser.rows.length > 0) {
-        skipped.push(email)
-        skippedReasons.push(`${email}: existing user`)
-        continue
-      }
-
-      const result = await pool.query(
-        `INSERT INTO cold_contacts (email, first_name, business_name, note)
-         VALUES ($1,$2,$3,$4)
-         ON CONFLICT (email) DO NOTHING
-         RETURNING id`,
-        [email, c.first_name || null, c.business_name || null, c.note || null]
-      )
-      if (result.rows.length > 0) {
-        added++
-      } else {
-        skipped.push(email)
-        skippedReasons.push(`${email}: already in list`)
-      }
-    }
-
-    res.json({ added, skipped: skipped.length, skippedReasons })
-  } catch (err) {
-    serverError(res, err)
-  }
-})
-
-app.get('/api/admin/cold-contacts/stats', requireAdmin, async (req, res) => {
-  try {
-    const [stats, total, queuedToday, sentToday, recentSends, replies] = await Promise.all([
-      pool.query(`
-        SELECT status, COUNT(*)::int as count
-        FROM cold_contacts
-        GROUP BY status
-      `),
-      pool.query('SELECT COUNT(*)::int as count FROM cold_contacts'),
-      pool.query(
-        `SELECT COUNT(*)::int as count FROM cold_contacts
-         WHERE created_at >= CURRENT_DATE`
-      ),
-      pool.query(
-        `SELECT COUNT(*)::int as count FROM cold_contacts
-         WHERE sent_at >= CURRENT_DATE`
-      ),
-      pool.query(
-        `SELECT email, business_name, status, sent_at
-         FROM cold_contacts
-         WHERE status IN ('sent', 'replied', 'bounced', 'opted_out')
-         ORDER BY sent_at DESC NULLS LAST LIMIT 20`
-      ),
-      pool.query(
-        `SELECT email, business_name, sent_at
-         FROM cold_contacts
-         WHERE status='replied'
-         ORDER BY sent_at DESC NULLS LAST LIMIT 20`
-      )
-    ])
-    res.json({
-      byStatus: stats.rows,
-      total: total.rows[0]?.count || 0,
-      queuedToday: queuedToday.rows[0]?.count || 0,
-      sentToday: sentToday.rows[0]?.count || 0,
-      recentSends: recentSends.rows,
-      replies: replies.rows
-    })
-  } catch (err) {
-    serverError(res, err)
-  }
-})
-
-app.post('/api/admin/cold-suppression', async (req, res) => {
+// Run the nightly backup now (same code path as the 03:00 UTC job).
+app.post('/api/admin/backup', async (req, res) => {
   if (!checkAdminSecret(req, res)) return
   try {
-    const email = (req.body.email || '').toLowerCase().trim()
-    if (!email) return res.status(400).json({ error: 'email required' })
-    await pool.query(
-      `INSERT INTO cold_suppression (email, reason) VALUES ($1,$2) ON CONFLICT DO NOTHING`,
-      [email, req.body.reason || 'manual']
-    )
-    await pool.query(
-      `UPDATE cold_contacts SET status='opted_out' WHERE LOWER(email)=$1`,
-      [email]
-    )
-    res.json({ success: true })
+    res.json(await backupDatabase())
   } catch (err) {
-    serverError(res, err)
-  }
-})
-
-app.post('/api/admin/cold-send-test', requireAdmin, async (req, res) => {
-  if (!BREVO_API_KEY || !COLD_EMAIL_FROM) {
-    return res.status(400).json({
-      error: 'BREVO_API_KEY or COLD_EMAIL_FROM not set in Railway'
-    })
-  }
-  try {
-    const to = (req.body.email || '').trim()
-    if (!to || !to.includes('@')) return res.status(400).json({ error: 'email required' })
-    const { subject, html } = buildColdEmail({ email: to, first_name: 'Test', business_name: 'Test Studio' })
-    const result = await sendBrevoEmail({
-      from: COLD_EMAIL_FROM,
-      to,
-      subject: '[TEST] ' + subject,
-      html
-    })
-    if (!result) {
-      return res.status(500).json({ error: 'Brevo send failed' })
-    }
-    res.json({ success: true, messageId: result.messageId })
-  } catch (err) {
-    serverError(res, err)
-  }
-})
-
-// POST /api/admin/find-emails — web discovery + website scrape for photographer emails
-app.post('/api/admin/find-emails', requireAdmin, async (req, res) => {
-  const { city, state = 'USA' } = req.body
-  if (!city) return res.status(400).json({ error: 'city required' })
-
-  // Respond immediately, run in background
-  res.json({
-    success: true,
-    message: `Finding photographers in ${city}. Check stats in 60 seconds.`
-  })
-
-  findPhotographerEmails(city, state)
-    .then(emails => importFoundEmails(emails))
-    .then(r => console.log(`Find emails complete: +${r.added} added`))
-    .catch(err => console.error('Find emails error:', err.message))
-})
-
-// Video generation is retired (its deps broke the Railway build). Old video routes answer 410.
-const videoPaused = (req, res) => res.status(410).json({ error: 'Video generation is paused' })
-app.post('/api/admin/generate-video', requireAdmin, videoPaused)
-app.post('/api/admin/generate-explainer-video', requireAdmin, videoPaused)
-app.post('/api/admin/generate-tour-video', requireAdmin, videoPaused)
-app.post('/api/admin/generate-manim-video', requireAdmin, videoPaused)
-
-// GET /api/admin/generated-videos — list all videos
-app.get('/api/admin/generated-videos', requireAdmin, async (req, res) => {
-  try {
-    const { rows } = await pool.query(
-      `SELECT id, post_id, title, script, captions, status, r2_url, error, video_type, created_at, completed_at
-       FROM generated_videos ORDER BY created_at DESC LIMIT 100`
-    )
-    res.json(rows)
-  } catch (err) {
-    serverError(res, err)
-  }
-})
-
-app.post('/api/admin/generate-captions', requireAdmin, async (req, res) => {
-  const { script, videoId } = req.body
-  console.log('📝 Caption request — videoId:', videoId, 'script length:', script?.length || 0)
-  if (!script) {
-    console.log('📝 Caption failed: no script')
-    return res.status(400).json({ error: 'Script required' })
-  }
-
-  // Return cached captions from DB if available
-  if (videoId) {
-    try {
-      const cached = await pool.query('SELECT captions FROM generated_videos WHERE id=$1', [videoId])
-      if (cached.rows[0]?.captions) {
-        console.log('📝 Returning cached captions for video', videoId)
-        return res.json({ captions: JSON.parse(cached.rows[0].captions), cached: true })
-      }
-    } catch {}
-  }
-
-  if (!anthropic) return res.status(503).json({ error: 'AI not configured' })
-  try {
-    console.log('📝 Calling Claude Haiku for captions...')
-    const captionRes = await anthropic.messages.create({
-      model: 'claude-haiku-4-5-20251001',
-      max_tokens: 600,
-      messages: [{
-        role: 'user',
-        content: `Generate platform captions for this PortalKit video. PortalKit is a client portal SaaS for wedding photographers, $29-39/month, free trial at getportalkit.com.
-
-Script: ${script.slice(0, 400)}
-
-NEVER invent testimonials, customer quotes, customer counts, review counts, or statistics. Do not claim results, savings, or usage numbers for PortalKit or its users. Only state facts about features and pricing given here.
-
-Return ONLY a JSON object, no markdown, no explanation:
-{"instagram":"2-3 sentences + 3-5 hashtags, max 300 chars","tiktok":"hook + 1 sentence, max 100 chars, 2 hashtags","twitter":"punchy, max 240 chars, 1-2 hashtags","linkedin":"professional, value-first, max 400 chars, no hashtags","youtube_shorts":"descriptive, max 80 chars"}`
-      }]
-    })
-
-    console.log('📝 Claude response received')
-    const raw = captionRes.content[0]?.text || '{}'
-    const clean = raw
-      .replace(/^```json\s*/i, '')
-      .replace(/^```\s*/i, '')
-      .replace(/\s*```$/i, '')
-      .trim()
-
-    console.log('📝 Raw caption response:', clean.slice(0, 100))
-
-    let captions
-    try {
-      captions = JSON.parse(clean)
-    } catch (parseErr) {
-      console.error('📝 JSON parse failed:', clean.slice(0, 200))
-      return res.status(500).json({ error: 'Failed to parse captions', raw: clean.slice(0, 200) })
-    }
-
-    // Save captions to DB so future requests use cache
-    if (videoId) {
-      pool.query('UPDATE generated_videos SET captions=$1 WHERE id=$2', [JSON.stringify(captions), videoId]).catch(() => {})
-    }
-
-    console.log('📝 Captions generated successfully')
-    return res.json({ captions })
-  } catch (err) {
-    console.error('📝 Caption generation error:', err.message)
-    return serverError(res, err)
-  }
-})
-
-app.delete('/api/admin/generated-videos/:id', requireAdmin, async (req, res) => {
-  try {
-    const record = await pool.query('SELECT r2_url FROM generated_videos WHERE id=$1', [req.params.id])
-    const r2Url = record.rows[0]?.r2_url
-    if (r2Url && r2 && R2_BUCKET) {
-      try {
-        const R2_PUBLIC_URL = process.env.R2_PUBLIC_URL || ''
-        const key = r2Url.replace(R2_PUBLIC_URL + '/', '')
-        if (key && key !== r2Url) {
-          await r2.send(new DeleteObjectCommand({ Bucket: R2_BUCKET, Key: key }))
-          console.log('🗑️ Deleted from R2:', key)
-        }
-      } catch (r2Err) {
-        console.error('R2 delete error:', r2Err.message)
-      }
-    }
-    await pool.query('DELETE FROM generated_videos WHERE id=$1', [req.params.id])
-    res.json({ success: true })
-  } catch (err) {
-    console.error('Delete video error:', err.message)
-    res.status(500).json({ error: 'Delete failed' })
+    console.error('Manual backup failed:', err.message)
+    res.status(500).json({ error: err.message })
   }
 })
 

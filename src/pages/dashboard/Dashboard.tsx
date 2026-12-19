@@ -68,7 +68,7 @@ export default function Dashboard() {
 
   const [showUpgradeModal, setShowUpgradeModal] = useState(false)
 
-  const isAdmin = user?.email?.toLowerCase() === import.meta.env.VITE_ADMIN_EMAIL?.toLowerCase()
+  const isAdmin = !!user?.is_admin
   const [showFeedbackPreview, setShowFeedbackPreview] = useState(false)
   const [feedbackPreviewKey, setFeedbackPreviewKey] = useState(0)
 

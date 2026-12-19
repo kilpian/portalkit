@@ -209,24 +209,14 @@ export const schemas = {
 
   // Admin
   'POST /api/admin/test-reminders': empty,
+  'POST /api/admin/backup': empty,
   'POST /api/admin/activate-account': obj({ email }),
   'POST /api/admin/reset-account': obj({ email }),
   'POST /api/admin/affiliates': obj({ name: req(200), email, affiliate_code: req(50), commission_percent: opt(z.number().min(0).max(100)) }),
   'PATCH /api/admin/affiliates/:id': obj({ status: z.enum(['pending', 'active', 'paused']) }),
   'POST /api/admin/generate-content': empty,
   'POST /api/admin/blog/generate': obj({ topic: opt(s(500)) }),
-  'POST /api/admin/generate-reddit-content': empty,
-  'POST /api/admin/reddit-content': empty,
   'PATCH /api/admin/generated-content/:id': obj({ status: z.enum(['pending', 'posted', 'skipped']) }),
-  'POST /api/admin/cold-contacts/import': obj({ contacts: list(loose({ email: opt(s(254)) }), 5000) }),
-  'POST /api/admin/cold-suppression': obj({ email, reason: opt(s(500)) }),
-  'POST /api/admin/cold-send-test': obj({ email }),
-  'POST /api/admin/find-emails': obj({ city: req(100), state: opt(s(100)) }),
-  'POST /api/admin/generate-video': loose({}),
-  'POST /api/admin/generate-explainer-video': loose({}),
-  'POST /api/admin/generate-tour-video': loose({}),
-  'POST /api/admin/generate-manim-video': loose({}),
-  'POST /api/admin/generate-captions': obj({ script: req(20_000), videoId: opt(id) }),
   'POST /api/admin/ip-bans': obj({ ip: z.string().regex(/^[0-9a-fA-F:.]{3,45}$/), reason: opt(s(500)), expires_at: opt(date) }),
 }
 

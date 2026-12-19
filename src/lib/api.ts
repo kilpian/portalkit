@@ -418,6 +418,7 @@ export interface PortalUser {
   stripe_connect_enabled?: boolean
   booking_username?: string | null
   referral_code?: string | null
+  is_admin?: boolean
   created_at: string
 }
 

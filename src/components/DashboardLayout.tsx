@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from 'react'
+import { useState, useEffect, useCallback, lazy, Suspense } from 'react'
 import { NavLink, Outlet, useNavigate, useLocation } from 'react-router-dom'
 import { useUser } from "@clerk/react"
 import { usePortalAuth } from '../context/AuthContext'
@@ -7,6 +7,8 @@ import { trialDaysLeft, freeUntil } from '../lib/plan'
 import Onboarding from '../pages/dashboard/Onboarding'
 import NotificationBell from './NotificationBell'
 import TrialBanner from './TrialBanner'
+
+const AdminNav = lazy(() => import('../admin').then(m => ({ default: m.AdminNav })))
 
 const ICON_DASHBOARD = (
   <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
@@ -119,7 +121,7 @@ const SETTINGS_ICON = (
 )
 
 // Defined OUTSIDE DashboardLayout so its reference is stable across renders
-function NavItem({ to, end, label, icon, collapsed, onClick, badge, disabled }: {
+export function NavItem({ to, end, label, icon, collapsed, onClick, badge, disabled }: {
   to: string; end?: boolean; label: string; icon: React.ReactNode; collapsed?: boolean; onClick?: () => void; badge?: number; disabled?: boolean
 }) {
   if (disabled) {
@@ -212,7 +214,7 @@ function UserAvatar({ imageUrl, initials, size = 32 }: { imageUrl?: string; init
 export default function DashboardLayout() {
   // FIX 3: use Clerk's useUser() directly for reliable, immediate user data
   const { user: clerkUser } = useUser()
-  const { user: portalUser, userLoaded, signOut, refreshUser } = usePortalAuth()
+  const { user: portalUser, signOut, refreshUser } = usePortalAuth()
   const { authFetch } = useApi()
   const navigate = useNavigate()
   const location = useLocation()
@@ -319,23 +321,10 @@ export default function DashboardLayout() {
           onClick={() => setMobileOpen(false)}
           icon={SETTINGS_ICON}
         />
-        {userLoaded && portalUser?.email?.toLowerCase() === import.meta.env.VITE_ADMIN_EMAIL?.toLowerCase() && (
-          <>
-            <NavItem
-              to="/dashboard/content"
-              label="Content"
-              collapsed={isCollapsed}
-              onClick={() => setMobileOpen(false)}
-              icon={<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><polyline points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>}
-            />
-            <NavItem
-              to="/dashboard/customers"
-              label="Customers"
-              collapsed={isCollapsed}
-              onClick={() => setMobileOpen(false)}
-              icon={<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>}
-            />
-          </>
+        {portalUser?.is_admin && (
+          <Suspense fallback={null}>
+            <AdminNav collapsed={isCollapsed} onClick={() => setMobileOpen(false)} />
+          </Suspense>
         )}
       </div>
 

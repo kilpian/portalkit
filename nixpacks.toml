@@ -1,7 +1,15 @@
 [phases.setup]
 nixPkgs = ['nodejs_24', 'dejavu_fonts', 'fontconfig', 'pkg-config']
 
+# pg_dump for the nightly backup must match the Railway Postgres major (18).
+# The default nixpkgs pin stops at 16, so this one package comes from nixos-25.11.
+[phases.pgtools]
+dependsOn = ['setup']
+nixPkgs = ['postgresql_18']
+nixpkgsArchive = 'b6018f87da91d19d0ab4cf979885689b469cdd41'
+
 [phases.build]
+dependsOn = ['pgtools']
 cmds = [
   'npm install --production=false',
 ]

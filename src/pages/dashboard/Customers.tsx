@@ -114,7 +114,7 @@ export default function Customers() {
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
 
-  const isAdmin = user?.email?.toLowerCase() === import.meta.env.VITE_ADMIN_EMAIL?.toLowerCase()
+  const isAdmin = !!user?.is_admin
 
   const fetchData = useCallback(async () => {
     setLoading(true)

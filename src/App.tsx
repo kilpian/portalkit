@@ -1,5 +1,6 @@
+import { lazy, Suspense } from 'react'
 import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom'
-import { AuthProvider } from './context/AuthContext'
+import { AuthProvider, usePortalAuth } from './context/AuthContext'
 import ProtectedRoute from './components/ProtectedRoute'
 import DashboardLayout from './components/DashboardLayout'
 
@@ -27,11 +28,19 @@ import LeadForm from './pages/dashboard/LeadForm'
 import PaymentLinks from './pages/dashboard/PaymentLinks'
 import Proposals from './pages/dashboard/Proposals'
 import Gallery from './pages/dashboard/Gallery'
-import ContentEngine from './pages/dashboard/ContentEngine'
-import Customers from './pages/dashboard/Customers'
 import InquiryPage from './pages/InquiryPage'
 import PaymentLinkPage from './pages/PaymentLinkPage'
 import ProposalPage from './pages/ProposalPage'
+
+const AdminRoutes = lazy(() => import('./admin').then(m => ({ default: m.AdminRoutes })))
+
+// Unknown /dashboard/* paths: admins get the admin chunk, everyone else goes home.
+function AdminGate() {
+  const { user, userLoaded } = usePortalAuth()
+  if (!userLoaded) return null
+  if (!user?.is_admin) return <Navigate to="/dashboard" replace />
+  return <Suspense fallback={null}><AdminRoutes /></Suspense>
+}
 
 export default function App() {
   return (
@@ -75,8 +84,7 @@ export default function App() {
             <Route path="settings" element={<Settings />} />
             <Route path="upgraded" element={<Upgraded />} />
             <Route path="setup" element={<Setup />} />
-            <Route path="content" element={<ContentEngine />} />
-            <Route path="customers" element={<Customers />} />
+            <Route path="*" element={<AdminGate />} />
           </Route>
 
           {/* Fallback */}
